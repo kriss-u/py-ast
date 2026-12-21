@@ -1,3 +1,10 @@
+## [2.0.1](https://github.com/kriss-u/py-ast/compare/v2.0.0...v2.0.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **parser:** handle Python 3.15 unpacking, adjacent else and future inequality ([771de2a](https://github.com/kriss-u/py-ast/commit/771de2aee761a4dfcf600aa0fe74a69004016e21))
+
 # [2.0.0](https://github.com/kriss-u/py-ast/compare/v1.16.0...v2.0.0) (2026-10-15)
 
 
