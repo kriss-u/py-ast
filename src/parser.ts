@@ -3,6 +3,7 @@
  * Based on the Python ASDL grammar specification
  */
 
+import { importsBarryAsFLUFL } from "./future.js";
 import {
 	type QuoteContext,
 	quoteContextAt,
@@ -107,6 +108,7 @@ export interface ParseError extends Error {
 export class Parser {
 	private tokens: Token[];
 	private current = 0;
+	private barryAsFLUFL = false;
 	private includeComments: boolean;
 	private lastNonCommentTokenLine = 0; // Track the line of the last non-comment, non-newline token
 	private pendingComments: Comment[] = []; // Temporary storage for comments during expression parsing
@@ -804,6 +806,7 @@ export class Parser {
 				this.consume(TokenType.RPAR, "Expected ')' after import list");
 			}
 
+			this.barryAsFLUFL ||= importsBarryAsFLUFL(module, level, names);
 			return {
 				nodeType: "ImportFrom",
 				module,
@@ -3157,7 +3160,9 @@ export class Parser {
 				return yieldExpr;
 			}
 
-			const expr = this.parseStarNamedExpression();
+			const expr = this.check(TokenType.STAR)
+				? this.parseTestOrStarred(true)
+				: this.parseNamedExpression();
 			if (expr.nodeType === "Starred" && this.check(TokenType.RPAR)) {
 				throw this.error("cannot use starred expression here");
 			}
@@ -3920,11 +3925,7 @@ export class Parser {
 		}
 
 		if (this.match(TokenType.DOUBLESTAR)) {
-			// Dictionary starting with a `**expr` unpacking. Per CPython's
-			// grammar, the unpacked expression binds at `bitor` precedence
-			// (no ternary/lambda/comparison), unlike a `key: value` entry's
-			// value, which allows the full `expression` (test) grammar.
-			const firstValue = this.parseOrExpr();
+			const firstValue = this.parseUnpackingHead();
 
 			// PEP 798 dict comprehension unpacking (`{**d for d in ds}`):
 			// CPython records the unpacked expression as `key`, with no `value`.
@@ -4240,7 +4241,18 @@ export class Parser {
 		if (this.match(TokenType.EQEQUAL)) return { nodeType: "Eq" };
 		if (this.match(TokenType.GREATEREQUAL)) return { nodeType: "GtE" };
 		if (this.match(TokenType.LESSEQUAL)) return { nodeType: "LtE" };
-		if (this.match(TokenType.NOTEQUAL)) return { nodeType: "NotEq" };
+		if (this.match(TokenType.NOTEQUAL)) {
+			const op = this.previous();
+			if ((op.value === "<>") !== this.barryAsFLUFL) {
+				throw this.errorAt(
+					op,
+					this.barryAsFLUFL
+						? "with Barry as BDFL, use '<>' instead of '!='"
+						: "invalid syntax. Maybe you meant '!=' instead of '<>'?",
+				);
+			}
+			return { nodeType: "NotEq" };
+		}
 		if (this.match(TokenType.IN)) return { nodeType: "In" };
 		if (this.match(TokenType.IS)) {
 			if (this.match(TokenType.NOT)) {
@@ -5392,6 +5404,7 @@ export class Parser {
 		// narrower entry point doesn't understand (e.g. `f"{a != b}"` would
 		// otherwise lose `!= b` entirely instead of producing a `Compare`).
 		const tempParser = new Parser("");
+		tempParser.barryAsFLUFL = this.barryAsFLUFL;
 		let expr: ExprNode;
 		try {
 			tempParser.tokens = new Lexer(exprText, { implicitLineJoining: true })
@@ -5787,15 +5800,43 @@ export class Parser {
 	}
 
 	/**
+	 * PEP 798 allows a full expression after a leading `**` in a dict
+	 * comprehension or `*` in a generator. Until we reach the following
+	 * token this could also be a display, where the operand must bind at
+	 * bitwise-or precedence. Grouping parentheses start before the inner
+	 * node, so they exempt even a low-precedence expression from that check.
+	 */
+	private parseUnpackingHead(): ExprNode {
+		const start = this.peek();
+		const value = this.parseTest();
+		if (
+			!this.isComprehensionStart() &&
+			start.lineno === value.lineno &&
+			start.col_offset === value.col_offset &&
+			(value.nodeType === "BoolOp" ||
+				value.nodeType === "Compare" ||
+				value.nodeType === "IfExp" ||
+				value.nodeType === "Lambda" ||
+				(value.nodeType === "UnaryOp" && value.op.nodeType === "Not"))
+		) {
+			throw this.errorAt(start, "invalid syntax");
+		}
+		return value;
+	}
+
+	/**
 	 * Parses a `test`, or a starred expression (`*expr`) used as an element
 	 * of a list/tuple/call-argument context.
+	 * @param mayStartGenerator Whether a leading star can introduce a generator.
 	 * @returns The parsed expression, or a `Starred` node.
 	 * @throws {ParseError} On malformed expression syntax.
 	 */
-	private parseTestOrStarred(): ExprNode {
+	private parseTestOrStarred(mayStartGenerator = false): ExprNode {
 		if (this.match(TokenType.STAR)) {
 			const start = this.previous();
-			const value = this.parseExpr();
+			const value = mayStartGenerator
+				? this.parseUnpackingHead()
+				: this.parseExpr();
 			return {
 				nodeType: "Starred",
 				value,

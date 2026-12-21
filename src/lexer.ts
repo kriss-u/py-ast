@@ -93,7 +93,7 @@ export enum TokenType {
 
 	// Comparison operators
 	EQEQUAL = "EQEQUAL", // ==
-	NOTEQUAL = "NOTEQUAL", // !=
+	NOTEQUAL = "NOTEQUAL", // != or <>
 	LESS = "LESS", // <
 	GREATER = "GREATER", // >
 	LESSEQUAL = "LESSEQUAL", // <=
@@ -770,8 +770,8 @@ export class Lexer {
 			}
 		}
 
-		// Handle scientific notation
-		if (this.peek().toLowerCase() === "e") {
+		// Leave an adjacent "else" intact (e.g. 1 if 0else 2).
+		if (this.peek().toLowerCase() === "e" && /[0-9+-]/.test(this.peekNext())) {
 			value += this.peek();
 			this.advance();
 
@@ -986,6 +986,7 @@ export class Lexer {
 			case "==":
 				tokenType = TokenType.EQEQUAL;
 				break;
+			case "<>":
 			case "!=":
 				tokenType = TokenType.NOTEQUAL;
 				break;

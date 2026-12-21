@@ -1,3 +1,4 @@
+import { importsBarryAsFLUFL } from "./future.js";
 import type {
 	Arg,
 	Arguments,
@@ -178,6 +179,8 @@ export function unparse(
  * {@link UnparseContext}. Instances are single-use, driven by {@link unparse}.
  */
 class Unparser extends NodeVisitor {
+	private barryAsFLUFL = false;
+
 	/**
 	 * @param context - Shared mutable state (output buffer, indentation,
 	 *   current precedence) that all `visit_*` methods read from and write to.
@@ -767,6 +770,11 @@ class Unparser extends NodeVisitor {
 	 * and a `lazy` prefix when `node.is_lazy` is set (PEP 810, Python 3.15+).
 	 */
 	visit_ImportFrom(node: Extract<StmtNode, { nodeType: "ImportFrom" }>): void {
+		this.barryAsFLUFL ||= importsBarryAsFLUFL(
+			node.module,
+			node.level,
+			node.names,
+		);
 		this.fill(node.is_lazy ? "lazy from " : "from ");
 		if (node.level && node.level > 0) {
 			this.write(".".repeat(node.level));
@@ -1595,7 +1603,7 @@ class Unparser extends NodeVisitor {
 			case "Eq":
 				return "==";
 			case "NotEq":
-				return "!=";
+				return this.barryAsFLUFL ? "<>" : "!=";
 			case "Lt":
 				return "<";
 			case "LtE":

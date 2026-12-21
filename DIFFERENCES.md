@@ -69,7 +69,7 @@ few places its output deliberately differs from CPython's `ast.unparse`:
   two items.
 - A `u`-prefixed literal concatenated with an f-string (`u"a" f"{b}"`) keeps
   its prefix, so the literal's `kind="u"` survives.
-- `**` in a dict comprehension parenthesizes an operand that needs it
+- `**` in a dict comprehension keeps parentheses around conditionals
   (`{**(a if b else c) for ...}`).
 
 Like `ast.unparse`, it parenthesizes every walrus and every `yield` that isn't

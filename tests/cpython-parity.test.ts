@@ -186,6 +186,14 @@ describe("statements and expressions", () => {
 			"Expr(value=DictComp(key=Name(id='d'), generators=[comprehension(target=Name(id='d', ctx=Store()), iter=Name(id='ds'), is_async=0)]))",
 		],
 		[
+			"{**x or {} for x in xs}",
+			"Expr(value=DictComp(key=BoolOp(op=Or(), values=[Name(id='x'), Dict()]), generators=[comprehension(target=Name(id='x', ctx=Store()), iter=Name(id='xs'), is_async=0)]))",
+		],
+		[
+			"(*x if x else () async for x in xs)",
+			"Expr(value=GeneratorExp(elt=Starred(value=IfExp(test=Name(id='x'), body=Name(id='x'), orelse=Tuple())), generators=[comprehension(target=Name(id='x', ctx=Store()), iter=Name(id='xs'), is_async=1)]))",
+		],
+		[
 			"(*x for x in y)",
 			"Expr(value=GeneratorExp(elt=Starred(value=Name(id='x')), generators=[comprehension(target=Name(id='x', ctx=Store()), iter=Name(id='y'), is_async=0)]))",
 		],
@@ -544,6 +552,10 @@ describe("syntax CPython rejects", () => {
 		["f(z, x for x in y)", /Generator expression must be parenthesized/],
 		["f(x for x in y,)", /Generator expression must be parenthesized/],
 		["f(a=1, x for x in y)", /positional argument follows keyword argument/],
+		["(*x or y,)", /invalid syntax/],
+		["{**x == y}", /invalid syntax/],
+		["{**lambda: x}", /invalid syntax/],
+		["{**not x}", /invalid syntax/],
 		["(*a)", /cannot use starred expression here/],
 		['b"a" "b"', /cannot mix bytes and nonbytes literals/],
 		['"a" b"b"', /cannot mix bytes and nonbytes literals/],
@@ -574,7 +586,7 @@ describe("syntax CPython rejects", () => {
 /**
  * Exact `unparse` output. Where CPython's own `ast.unparse` is valid, this
  * matches it (e.g. parenthesizing every walrus and non-statement `yield`);
- * where it isn't (`f'{0:{{}'`, `{**a if b else c for a in d}`, a lone tuple
+ * where it isn't (`f'{0:{{}'`, a lone tuple
  * with-item re-split into two items, a dropped `u` prefix), py-ast's output
  * is verified to reparse in CPython to the original tree.
  */
@@ -618,5 +630,34 @@ describe("unparse output", () => {
 		['t"{ x = }"', 't" x = { x !r}"'],
 	])("unparses %j", (source, expected) => {
 		expect(unparse(parse(source))).toBe(expected);
+	});
+});
+
+describe("expressions embedded in CPython's grammar and syntax tests", () => {
+	checkParity([
+		[
+			"1 if 1else 0",
+			"Expr(value=IfExp(test=Constant(value=1), body=Constant(value=1), orelse=Constant(value=0)))",
+		],
+		[
+			"1 if 0else 0",
+			"Expr(value=IfExp(test=Constant(value=0), body=Constant(value=1), orelse=Constant(value=0)))",
+		],
+		[
+			"from __future__ import barry_as_FLUFL\n1<>2",
+			"Expr(value=Compare(left=Constant(value=1), ops=[NotEq()], comparators=[Constant(value=2)]))",
+		],
+		[
+			'from __future__ import (division, barry_as_FLUFL as b)\nfrom os import path\nf"{a<>b}"',
+			"Expr(value=JoinedStr(values=[FormattedValue(value=Compare(left=Name(id='a'), ops=[NotEq()], comparators=[Name(id='b')]), conversion=-1)]))",
+		],
+	]);
+
+	test.each([
+		["a <> b", "Maybe you meant '!='"],
+		["from .__future__ import barry_as_FLUFL\na <> b", "Maybe you meant '!='"],
+		["from __future__ import barry_as_FLUFL\na != b", "use '<>' instead"],
+	])("rejects the wrong inequality spelling in %j", (source, message) => {
+		expect(() => parse(source)).toThrow(message);
 	});
 });
