@@ -1531,6 +1531,18 @@ describe("Unparser", () => {
 			testUnparse("{x}", "{x}");
 			testRoundtrip("(42,)");
 		});
+
+		test.each<[string, string]>([
+			["plain double-quoted string", 'x = "plain ascii text"'],
+			["plain single-quoted string", "x = 'plain ascii text'"],
+			["double-quoted string with all escapes", 'x = "a\\nb\\rc\\td\\\\e\\"f"'],
+			["single-quoted string with escaped quote", "x = 'it\\'s\\r\\n\\t\\\\'"],
+			["prefixed single-quoted bytes literal", "x = b'hello\\r\\n'"],
+			["prefixed single-quoted unicode literal", "x = u'it\\'s ok'"],
+			["prefixed double-quoted bytes literal", 'x = b"hello\\t\\"world\\""'],
+		])("round-trips %s", (_label, code) => {
+			testUnparse(code, code);
+		});
 	});
 
 	describe("API Integration", () => {

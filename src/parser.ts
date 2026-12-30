@@ -58,6 +58,72 @@ interface SourcePosition {
 const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
+/** Compound-statement starter tokens that cannot follow a semicolon on the same line. */
+const SEMICOLON_DISALLOWED_TOKENS = new Set<TokenType>([
+	TokenType.IF,
+	TokenType.WHILE,
+	TokenType.FOR,
+	TokenType.TRY,
+	TokenType.WITH,
+	TokenType.DEF,
+	TokenType.CLASS,
+	TokenType.ASYNC,
+	TokenType.AT,
+]);
+
+/** Tokens that begin a compound statement rather than a small statement. */
+const COMPOUND_START_TOKENS = new Set<TokenType>([
+	TokenType.DEF,
+	TokenType.CLASS,
+	TokenType.IF,
+	TokenType.WHILE,
+	TokenType.FOR,
+	TokenType.TRY,
+	TokenType.WITH,
+	TokenType.ASYNC,
+]);
+
+/** Augmented-assignment operator tokens. */
+const AUG_ASSIGN_TOKENS = new Set<TokenType>([
+	TokenType.PLUSEQUAL,
+	TokenType.MINEQUAL,
+	TokenType.STAREQUAL,
+	TokenType.SLASHEQUAL,
+	TokenType.PERCENTEQUAL,
+	TokenType.AMPEREQUAL,
+	TokenType.VBAREQUAL,
+	TokenType.CIRCUMFLEXEQUAL,
+	TokenType.LEFTSHIFTEQUAL,
+	TokenType.RIGHTSHIFTEQUAL,
+	TokenType.DOUBLESTAREQUAL,
+	TokenType.DOUBLESLASHEQUAL,
+	TokenType.ATEQUAL,
+]);
+
+/** Single-token comparison operators (excluding two-token `not in`). */
+const COMPARISON_TOKENS = new Set<TokenType>([
+	TokenType.LESS,
+	TokenType.GREATER,
+	TokenType.EQEQUAL,
+	TokenType.GREATEREQUAL,
+	TokenType.LESSEQUAL,
+	TokenType.NOTEQUAL,
+	TokenType.IN,
+	TokenType.IS,
+]);
+
+/**
+ * Returns the index of the opening quote (`"` or `'`) in a `STRING` token's
+ * raw value, i.e. the length of its prefix (`0`, `1`, or `2`).
+ */
+function stringPrefixEnd(tokenValue: string): number {
+	let i = 0;
+	while (tokenValue.charCodeAt(i) !== 34 && tokenValue.charCodeAt(i) !== 39) {
+		i++;
+	}
+	return i;
+}
+
 /**
  * Options controlling how {@link parse} lexes and parses Python source.
  */
@@ -130,16 +196,9 @@ export class Parser {
 	 * @throws Error (or a lexer-specific error) if `source` cannot be tokenized.
 	 */
 	constructor(source: string, options: ParseOptions = {}) {
-		const lexer = new Lexer(source);
-		this.tokens = lexer.tokenize();
 		this.includeComments = options.comments ?? false;
-
-		// Filter out comments unless needed
-		if (!this.includeComments) {
-			this.tokens = this.tokens.filter(
-				(token) => token.type !== TokenType.COMMENT,
-			);
-		}
+		const lexer = new Lexer(source, { comments: this.includeComments });
+		this.tokens = lexer.tokenize();
 	}
 
 	/**
@@ -433,20 +492,7 @@ export class Parser {
 		const hadSemi = this.match(TokenType.SEMI);
 
 		// Only simple statements can follow a `;` on the same line.
-		if (
-			hadSemi &&
-			[
-				TokenType.IF,
-				TokenType.WHILE,
-				TokenType.FOR,
-				TokenType.TRY,
-				TokenType.WITH,
-				TokenType.DEF,
-				TokenType.CLASS,
-				TokenType.ASYNC,
-				TokenType.AT,
-			].some((type) => this.check(type))
-		) {
+		if (hadSemi && SEMICOLON_DISALLOWED_TOKENS.has(this.peek().type)) {
 			throw this.error("invalid syntax");
 		}
 
@@ -495,16 +541,7 @@ export class Parser {
 		const start = this.peek();
 
 		// Check if this is a compound statement keyword - let parseCompoundStmt handle it
-		if (
-			this.check(TokenType.DEF) ||
-			this.check(TokenType.CLASS) ||
-			this.check(TokenType.IF) ||
-			this.check(TokenType.WHILE) ||
-			this.check(TokenType.FOR) ||
-			this.check(TokenType.TRY) ||
-			this.check(TokenType.WITH) ||
-			this.check(TokenType.ASYNC)
-		) {
+		if (COMPOUND_START_TOKENS.has(start.type)) {
 			return null;
 		}
 
@@ -2112,9 +2149,10 @@ export class Parser {
 			((this.check(TokenType.MINUS) || this.check(TokenType.PLUS)) &&
 				this.peekNext().type === TokenType.NUMBER)
 		) {
-			const sign = this.match(TokenType.MINUS, TokenType.PLUS)
-				? this.previous()
-				: null;
+			const sign =
+				this.check(TokenType.MINUS) || this.check(TokenType.PLUS)
+					? this.advance()
+					: null;
 			const numToken = this.consume(
 				TokenType.NUMBER,
 				"Expected number in pattern",
@@ -2187,12 +2225,17 @@ export class Parser {
 		// `True`/`False`/`None` are `MatchSingleton` patterns in CPython, not
 		// `MatchValue` — `MatchValue` is reserved for literals whose equality
 		// (`==`) is checked, while singletons are checked with `is`.
-		if (this.match(TokenType.TRUE, TokenType.FALSE, TokenType.NONE)) {
-			const token = this.previous();
+		const singletonType = this.peek().type;
+		if (
+			singletonType === TokenType.TRUE ||
+			singletonType === TokenType.FALSE ||
+			singletonType === TokenType.NONE
+		) {
+			this.advance();
 			const value =
-				token.type === TokenType.TRUE
+				singletonType === TokenType.TRUE
 					? true
-					: token.type === TokenType.FALSE
+					: singletonType === TokenType.FALSE
 						? false
 						: null;
 
@@ -2624,10 +2667,14 @@ export class Parser {
 		const start = this.peek();
 		let expr = this.parseArithExpr();
 
-		while (this.match(TokenType.LEFTSHIFT, TokenType.RIGHTSHIFT)) {
-			const opToken = this.previous();
+		for (
+			let opType = this.peek().type;
+			opType === TokenType.LEFTSHIFT || opType === TokenType.RIGHTSHIFT;
+			opType = this.peek().type
+		) {
+			this.advance();
 			const op: OperatorNode =
-				opToken.type === TokenType.LEFTSHIFT
+				opType === TokenType.LEFTSHIFT
 					? { nodeType: "LShift" }
 					: { nodeType: "RShift" };
 			const right = this.parseArithExpr();
@@ -2656,12 +2703,14 @@ export class Parser {
 		const start = this.peek();
 		let expr = this.parseTerm();
 
-		while (this.match(TokenType.PLUS, TokenType.MINUS)) {
-			const opToken = this.previous();
+		for (
+			let opType = this.peek().type;
+			opType === TokenType.PLUS || opType === TokenType.MINUS;
+			opType = this.peek().type
+		) {
+			this.advance();
 			const op: OperatorNode =
-				opToken.type === TokenType.PLUS
-					? { nodeType: "Add" }
-					: { nodeType: "Sub" };
+				opType === TokenType.PLUS ? { nodeType: "Add" } : { nodeType: "Sub" };
 			const right = this.parseTerm();
 
 			expr = {
@@ -2689,30 +2738,24 @@ export class Parser {
 		const start = this.peek();
 		let expr = this.parseFactor();
 
-		while (
-			this.match(
-				TokenType.STAR,
-				TokenType.AT,
-				TokenType.SLASH,
-				TokenType.DOUBLESLASH,
-				TokenType.PERCENT,
-			)
-		) {
-			const opToken = this.previous();
+		while (true) {
+			const opType = this.peek().type;
 			let op: OperatorNode;
-
-			if (opToken.type === TokenType.STAR) {
+			if (opType === TokenType.STAR) {
 				op = { nodeType: "Mult" };
-			} else if (opToken.type === TokenType.AT) {
+			} else if (opType === TokenType.AT) {
 				op = { nodeType: "MatMult" };
-			} else if (opToken.type === TokenType.SLASH) {
+			} else if (opType === TokenType.SLASH) {
 				op = { nodeType: "Div" };
-			} else if (opToken.type === TokenType.DOUBLESLASH) {
+			} else if (opType === TokenType.DOUBLESLASH) {
 				op = { nodeType: "FloorDiv" };
-			} else {
+			} else if (opType === TokenType.PERCENT) {
 				op = { nodeType: "Mod" };
+			} else {
+				break;
 			}
 
+			this.advance();
 			const right = this.parseFactor();
 
 			expr = {
@@ -2737,13 +2780,18 @@ export class Parser {
 	 * @throws {ParseError} On malformed expression syntax.
 	 */
 	private parseFactor(): ExprNode {
-		if (this.match(TokenType.PLUS, TokenType.MINUS, TokenType.TILDE)) {
-			const start = this.previous();
+		const opType = this.peek().type;
+		if (
+			opType === TokenType.PLUS ||
+			opType === TokenType.MINUS ||
+			opType === TokenType.TILDE
+		) {
+			const start = this.advance();
 			let op: UnaryOpNode;
 
-			if (start.type === TokenType.PLUS) {
+			if (opType === TokenType.PLUS) {
 				op = { nodeType: "UAdd" };
-			} else if (start.type === TokenType.MINUS) {
+			} else if (opType === TokenType.MINUS) {
 				op = { nodeType: "USub" };
 			} else {
 				op = { nodeType: "Invert" };
@@ -3063,160 +3111,152 @@ export class Parser {
 	private parseAtom(): ExprNode {
 		const start = this.peek();
 
-		if (this.match(TokenType.NAME)) {
-			const token = this.previous();
-			return {
-				nodeType: "Name",
-				id: token.value,
-				ctx: this.createLoad(),
-				lineno: token.lineno,
-				col_offset: token.col_offset,
-				end_lineno: this.previous().end_lineno,
-				end_col_offset: this.previous().end_col_offset,
-			};
-		}
-
-		if (this.match(TokenType.NUMBER)) {
-			const token = this.previous();
-			return {
-				nodeType: "Constant",
-				value: this.parseNumber(token.value),
-				lineno: token.lineno,
-				col_offset: token.col_offset,
-				end_lineno: this.previous().end_lineno,
-				end_col_offset: this.previous().end_col_offset,
-			};
-		}
-
-		if (this.check(TokenType.STRING)) {
-			return this.parseConcatenatedStringLiteral();
-		}
-
-		if (this.match(TokenType.TRUE)) {
-			const token = this.previous();
-			return {
-				nodeType: "Constant",
-				value: true,
-				lineno: token.lineno,
-				col_offset: token.col_offset,
-				end_lineno: this.previous().end_lineno,
-				end_col_offset: this.previous().end_col_offset,
-			};
-		}
-
-		if (this.match(TokenType.FALSE)) {
-			const token = this.previous();
-			return {
-				nodeType: "Constant",
-				value: false,
-				lineno: token.lineno,
-				col_offset: token.col_offset,
-				end_lineno: this.previous().end_lineno,
-				end_col_offset: this.previous().end_col_offset,
-			};
-		}
-
-		if (this.match(TokenType.NONE)) {
-			const token = this.previous();
-			return {
-				nodeType: "Constant",
-				value: null,
-				lineno: token.lineno,
-				col_offset: token.col_offset,
-				end_lineno: this.previous().end_lineno,
-				end_col_offset: this.previous().end_col_offset,
-			};
-		}
-
-		if (this.match(TokenType.ELLIPSIS)) {
-			const token = this.previous();
-			return {
-				nodeType: "Constant",
-				value: "...", // Ellipsis representation
-				lineno: token.lineno,
-				col_offset: token.col_offset,
-				end_lineno: this.previous().end_lineno,
-				end_col_offset: this.previous().end_col_offset,
-			};
-		}
-
-		if (this.match(TokenType.LPAR)) {
-			if (this.match(TokenType.RPAR)) {
-				// Empty tuple
+		switch (start.type) {
+			case TokenType.NAME: {
+				this.advance();
 				return {
-					nodeType: "Tuple",
-					elts: [],
+					nodeType: "Name",
+					id: start.value,
 					ctx: this.createLoad(),
 					lineno: start.lineno,
 					col_offset: start.col_offset,
-					end_lineno: this.previous().end_lineno,
-					end_col_offset: this.previous().end_col_offset,
+					end_lineno: start.end_lineno,
+					end_col_offset: start.end_col_offset,
 				};
 			}
-
-			if (this.check(TokenType.YIELD)) {
-				const yieldExpr = this.parseYieldExpr();
-				this.consume(TokenType.RPAR, "Expected ')' after yield expression");
-				return yieldExpr;
-			}
-
-			const expr = this.check(TokenType.STAR)
-				? this.parseTestOrStarred(true)
-				: this.parseNamedExpression();
-			if (expr.nodeType === "Starred" && this.check(TokenType.RPAR)) {
-				throw this.error("cannot use starred expression here");
-			}
-
-			// Check for generator expression
-			if (this.isComprehensionStart()) {
-				const generators = this.parseComprehensions();
-				this.consume(TokenType.RPAR, "Expected ')' after generator expression");
-
+			case TokenType.NUMBER: {
+				this.advance();
 				return {
-					nodeType: "GeneratorExp",
-					elt: expr,
-					generators,
+					nodeType: "Constant",
+					value: this.parseNumber(start.value),
 					lineno: start.lineno,
 					col_offset: start.col_offset,
-					end_lineno: this.previous().end_lineno,
-					end_col_offset: this.previous().end_col_offset,
+					end_lineno: start.end_lineno,
+					end_col_offset: start.end_col_offset,
 				};
 			}
-
-			// Check for tuple
-			if (this.match(TokenType.COMMA)) {
-				const elts = [expr];
-
-				while (!this.check(TokenType.RPAR) && !this.isAtEnd()) {
-					elts.push(this.parseStarNamedExpression());
-					if (!this.match(TokenType.COMMA)) break;
+			case TokenType.STRING:
+				return this.parseConcatenatedStringLiteral();
+			case TokenType.TRUE:
+				this.advance();
+				return {
+					nodeType: "Constant",
+					value: true,
+					lineno: start.lineno,
+					col_offset: start.col_offset,
+					end_lineno: start.end_lineno,
+					end_col_offset: start.end_col_offset,
+				};
+			case TokenType.FALSE:
+				this.advance();
+				return {
+					nodeType: "Constant",
+					value: false,
+					lineno: start.lineno,
+					col_offset: start.col_offset,
+					end_lineno: start.end_lineno,
+					end_col_offset: start.end_col_offset,
+				};
+			case TokenType.NONE:
+				this.advance();
+				return {
+					nodeType: "Constant",
+					value: null,
+					lineno: start.lineno,
+					col_offset: start.col_offset,
+					end_lineno: start.end_lineno,
+					end_col_offset: start.end_col_offset,
+				};
+			case TokenType.ELLIPSIS:
+				this.advance();
+				return {
+					nodeType: "Constant",
+					value: "...", // Ellipsis representation
+					lineno: start.lineno,
+					col_offset: start.col_offset,
+					end_lineno: start.end_lineno,
+					end_col_offset: start.end_col_offset,
+				};
+			case TokenType.LPAR: {
+				this.advance();
+				if (this.match(TokenType.RPAR)) {
+					// Empty tuple
+					return {
+						nodeType: "Tuple",
+						elts: [],
+						ctx: this.createLoad(),
+						lineno: start.lineno,
+						col_offset: start.col_offset,
+						end_lineno: this.previous().end_lineno,
+						end_col_offset: this.previous().end_col_offset,
+					};
 				}
 
-				this.consume(TokenType.RPAR, "Expected ')' after tuple");
-				return {
-					nodeType: "Tuple",
-					elts,
-					ctx: this.createLoad(),
-					lineno: start.lineno,
-					col_offset: start.col_offset,
-					end_lineno: this.previous().end_lineno,
-					end_col_offset: this.previous().end_col_offset,
-				};
+				if (this.check(TokenType.YIELD)) {
+					const yieldExpr = this.parseYieldExpr();
+					this.consume(TokenType.RPAR, "Expected ')' after yield expression");
+					return yieldExpr;
+				}
+
+				const expr = this.check(TokenType.STAR)
+					? this.parseTestOrStarred(true)
+					: this.parseNamedExpression();
+				if (expr.nodeType === "Starred" && this.check(TokenType.RPAR)) {
+					throw this.error("cannot use starred expression here");
+				}
+
+				// Check for generator expression
+				if (this.isComprehensionStart()) {
+					const generators = this.parseComprehensions();
+					this.consume(
+						TokenType.RPAR,
+						"Expected ')' after generator expression",
+					);
+
+					return {
+						nodeType: "GeneratorExp",
+						elt: expr,
+						generators,
+						lineno: start.lineno,
+						col_offset: start.col_offset,
+						end_lineno: this.previous().end_lineno,
+						end_col_offset: this.previous().end_col_offset,
+					};
+				}
+
+				// Check for tuple
+				if (this.match(TokenType.COMMA)) {
+					const elts = [expr];
+
+					while (!this.check(TokenType.RPAR) && !this.isAtEnd()) {
+						elts.push(this.parseStarNamedExpression());
+						if (!this.match(TokenType.COMMA)) break;
+					}
+
+					this.consume(TokenType.RPAR, "Expected ')' after tuple");
+					return {
+						nodeType: "Tuple",
+						elts,
+						ctx: this.createLoad(),
+						lineno: start.lineno,
+						col_offset: start.col_offset,
+						end_lineno: this.previous().end_lineno,
+						end_col_offset: this.previous().end_col_offset,
+					};
+				}
+
+				this.consume(TokenType.RPAR, "Expected ')' after expression");
+				return expr;
 			}
-
-			this.consume(TokenType.RPAR, "Expected ')' after expression");
-			return expr;
+			case TokenType.LSQB:
+				this.advance();
+				return this.parseListOrListComp(start);
+			case TokenType.LBRACE:
+				this.advance();
+				return this.parseDictOrSetOrComp(start);
+			default:
+				throw this.error("Unexpected token in expression");
 		}
-
-		if (this.match(TokenType.LSQB)) {
-			return this.parseListOrListComp(start);
-		}
-
-		if (this.match(TokenType.LBRACE)) {
-			return this.parseDictOrSetOrComp(start);
-		}
-
-		throw this.error("Unexpected token in expression");
 	}
 
 	// ==== Helper parsers ====
@@ -4156,21 +4196,7 @@ export class Parser {
 	 * @returns `true` if the current token is an augmented-assignment operator.
 	 */
 	private matchAugAssign(): boolean {
-		return (
-			this.check(TokenType.PLUSEQUAL) ||
-			this.check(TokenType.MINEQUAL) ||
-			this.check(TokenType.STAREQUAL) ||
-			this.check(TokenType.SLASHEQUAL) ||
-			this.check(TokenType.PERCENTEQUAL) ||
-			this.check(TokenType.AMPEREQUAL) ||
-			this.check(TokenType.VBAREQUAL) ||
-			this.check(TokenType.CIRCUMFLEXEQUAL) ||
-			this.check(TokenType.LEFTSHIFTEQUAL) ||
-			this.check(TokenType.RIGHTSHIFTEQUAL) ||
-			this.check(TokenType.DOUBLESTAREQUAL) ||
-			this.check(TokenType.DOUBLESLASHEQUAL) ||
-			this.check(TokenType.ATEQUAL)
-		);
+		return AUG_ASSIGN_TOKENS.has(this.peek().type);
 	}
 
 	/**
@@ -4215,16 +4241,10 @@ export class Parser {
 	 * @returns `true` if the current position begins a comparison operator.
 	 */
 	private matchComparison(): boolean {
+		const type = this.peek().type;
 		return (
-			this.check(TokenType.LESS) ||
-			this.check(TokenType.GREATER) ||
-			this.check(TokenType.EQEQUAL) ||
-			this.check(TokenType.GREATEREQUAL) ||
-			this.check(TokenType.LESSEQUAL) ||
-			this.check(TokenType.NOTEQUAL) ||
-			this.check(TokenType.IN) ||
-			this.check(TokenType.IS) ||
-			(this.check(TokenType.NOT) && this.checkNext(TokenType.IN))
+			COMPARISON_TOKENS.has(type) ||
+			(type === TokenType.NOT && this.checkNext(TokenType.IN))
 		);
 	}
 
@@ -4340,32 +4360,36 @@ export class Parser {
 	 *   literals.
 	 */
 	private parseNumber(value: string): number | bigint | PyComplex {
-		if (value.endsWith("j") || value.endsWith("J")) {
+		const len = value.length;
+		const lastCode = value.charCodeAt(len - 1);
+		if (lastCode === 106 || lastCode === 74) {
 			return new PyComplex(0, parseFloat(value.slice(0, -1)));
 		}
 
 		// Hex/octal/binary literals must be checked before the float
 		// heuristic below: a hex literal's digits can themselves contain
 		// `e` (e.g. `0x008e`), which isn't a float exponent there.
-		if (
-			value.startsWith("0x") ||
-			value.startsWith("0X") ||
-			value.startsWith("0o") ||
-			value.startsWith("0O") ||
-			value.startsWith("0b") ||
-			value.startsWith("0B")
-		) {
-			const big = BigInt(value);
-			return big >= MIN_SAFE_BIGINT && big <= MAX_SAFE_BIGINT
-				? Number(big)
-				: big;
+		if (value.charCodeAt(0) === 48 && len >= 2) {
+			const baseCode = value.charCodeAt(1) | 32;
+			if (baseCode === 120 || baseCode === 111 || baseCode === 98) {
+				if (len > 2 && len <= 15) {
+					return Number(value);
+				}
+				const big = BigInt(value);
+				return big >= MIN_SAFE_BIGINT && big <= MAX_SAFE_BIGINT
+					? Number(big)
+					: big;
+			}
 		}
 
 		if (value.includes(".") || value.includes("e") || value.includes("E")) {
 			return parseFloat(value);
 		}
 
-		// Decimal integer literal.
+		// Decimal integer literal: <= 15 digits always fits a JS safe integer.
+		if (len <= 15) {
+			return Number(value);
+		}
 		const big = BigInt(value);
 		return big >= MIN_SAFE_BIGINT && big <= MAX_SAFE_BIGINT ? Number(big) : big;
 	}
@@ -4379,31 +4403,24 @@ export class Parser {
 	 * @returns The decoded string content.
 	 */
 	private parseString(value: string): string {
-		// Check for string prefixes (f, r, b, u, etc.)
-		let prefix = "";
-		let actualValue = value;
+		const prefixEnd = stringPrefixEnd(value);
+		const quoteCode = value.charCodeAt(prefixEnd);
+		const isTriple =
+			value.charCodeAt(prefixEnd + 1) === quoteCode &&
+			value.charCodeAt(prefixEnd + 2) === quoteCode;
+		const quoteLen = isTriple ? 3 : 1;
+		const content = value.slice(prefixEnd + quoteLen, value.length - quoteLen);
 
-		// Extract prefix if present
-		const prefixMatch = value.match(/^([fFrRbBuUtT]+)/);
-		if (prefixMatch) {
-			prefix = prefixMatch[1].toLowerCase();
-			actualValue = value.slice(prefix.length);
+		if (prefixEnd > 0) {
+			const prefix = value.slice(0, prefixEnd).toLowerCase();
+			// For raw strings, don't process escape sequences
+			if (prefix.includes("r")) {
+				return content;
+			}
+			return this.decodeEscapes(content, prefix.includes("b"));
 		}
 
-		// Remove quotes
-		let content = actualValue.slice(1, -1);
-
-		// Handle triple quotes
-		if (actualValue.startsWith('"""') || actualValue.startsWith("'''")) {
-			content = actualValue.slice(3, -3);
-		}
-
-		// For raw strings, don't process escape sequences
-		if (prefix.includes("r")) {
-			return content;
-		}
-
-		return this.decodeEscapes(content, prefix.includes("b"));
+		return this.decodeEscapes(content, false);
 	}
 
 	/**
@@ -4425,56 +4442,73 @@ export class Parser {
 	 * @returns The decoded content.
 	 */
 	private decodeEscapes(content: string, isBytes: boolean): string {
+		let backslashIdx = content.indexOf("\\");
+		if (backslashIdx === -1) {
+			return content;
+		}
+
 		let result = "";
 		let i = 0;
 		const len = content.length;
 
-		while (i < len) {
-			const ch = content[i];
-			if (ch !== "\\" || i === len - 1) {
-				result += ch;
-				i++;
-				continue;
+		while (backslashIdx !== -1) {
+			if (backslashIdx > i) {
+				result += content.slice(i, backslashIdx);
+			}
+			i = backslashIdx;
+
+			if (i === len - 1) {
+				result += "\\";
+				return result;
 			}
 
 			const next = content[i + 1];
 			switch (next) {
 				case "\n":
 					i += 2; // line continuation: dropped entirely
+					backslashIdx = content.indexOf("\\", i);
 					continue;
 				case "\\":
 				case "'":
 				case '"':
 					result += next;
 					i += 2;
+					backslashIdx = content.indexOf("\\", i);
 					continue;
 				case "a":
 					result += "\x07";
 					i += 2;
+					backslashIdx = content.indexOf("\\", i);
 					continue;
 				case "b":
 					result += "\b";
 					i += 2;
+					backslashIdx = content.indexOf("\\", i);
 					continue;
 				case "f":
 					result += "\f";
 					i += 2;
+					backslashIdx = content.indexOf("\\", i);
 					continue;
 				case "n":
 					result += "\n";
 					i += 2;
+					backslashIdx = content.indexOf("\\", i);
 					continue;
 				case "r":
 					result += "\r";
 					i += 2;
+					backslashIdx = content.indexOf("\\", i);
 					continue;
 				case "t":
 					result += "\t";
 					i += 2;
+					backslashIdx = content.indexOf("\\", i);
 					continue;
 				case "v":
 					result += "\v";
 					i += 2;
+					backslashIdx = content.indexOf("\\", i);
 					continue;
 				case "x": {
 					const hex = content.slice(i + 2, i + 4);
@@ -4482,9 +4516,10 @@ export class Parser {
 						result += String.fromCharCode(parseInt(hex, 16));
 						i += 4;
 					} else {
-						result += ch + next;
+						result += `\\${next}`;
 						i += 2;
 					}
+					backslashIdx = content.indexOf("\\", i);
 					continue;
 				}
 			}
@@ -4505,6 +4540,7 @@ export class Parser {
 				const code = parseInt(digits, 8);
 				result += String.fromCharCode(isBytes ? code & 0xff : code);
 				i += 1 + digits.length;
+				backslashIdx = content.indexOf("\\", i);
 				continue;
 			}
 
@@ -4513,6 +4549,7 @@ export class Parser {
 				if (/^[0-9a-fA-F]{4}$/.test(hex)) {
 					result += String.fromCharCode(parseInt(hex, 16));
 					i += 6;
+					backslashIdx = content.indexOf("\\", i);
 					continue;
 				}
 			}
@@ -4522,6 +4559,7 @@ export class Parser {
 				if (/^[0-9a-fA-F]{8}$/.test(hex)) {
 					result += String.fromCodePoint(parseInt(hex, 16));
 					i += 10;
+					backslashIdx = content.indexOf("\\", i);
 					continue;
 				}
 			}
@@ -4531,14 +4569,20 @@ export class Parser {
 				if (end !== -1) {
 					result += content.slice(i, end + 1);
 					i = end + 1;
+					backslashIdx = content.indexOf("\\", i);
 					continue;
 				}
 			}
 
 			// Unrecognized escape: keep the backslash and the following
 			// character literally, matching CPython.
-			result += ch + next;
+			result += `\\${next}`;
 			i += 2;
+			backslashIdx = content.indexOf("\\", i);
+		}
+
+		if (i < len) {
+			result += content.slice(i);
 		}
 
 		return result;
@@ -4554,22 +4598,12 @@ export class Parser {
 	 * @returns The prefix concatenated with its quote characters.
 	 */
 	private getStringQuoteStyle(tokenValue: string): string {
-		// Extract any prefix (f, r, b, u, etc.); the `*` quantifier means this
-		// regex always matches from position 0, so the capture group is
-		// always defined (possibly empty).
-		const [, prefix] = tokenValue.match(/^([fFrRbBuUtT]*)/) as [string, string];
-		const withoutPrefix = tokenValue.slice(prefix.length);
-
-		if (withoutPrefix.startsWith('"""')) {
-			return `${prefix}"""`;
-		}
-		if (withoutPrefix.startsWith("'''")) {
-			return `${prefix}'''`;
-		}
-		if (withoutPrefix.startsWith('"')) {
-			return `${prefix}"`;
-		}
-		return `${prefix}'`;
+		const prefixEnd = stringPrefixEnd(tokenValue);
+		const quoteCode = tokenValue.charCodeAt(prefixEnd);
+		const isTriple =
+			tokenValue.charCodeAt(prefixEnd + 1) === quoteCode &&
+			tokenValue.charCodeAt(prefixEnd + 2) === quoteCode;
+		return tokenValue.slice(0, prefixEnd + (isTriple ? 3 : 1));
 	}
 
 	/**
@@ -4583,7 +4617,8 @@ export class Parser {
 	 * @returns `"u"` or `undefined`.
 	 */
 	private cpythonStringKind(quoteStyle: string): string | undefined {
-		return /^[uU]/.test(quoteStyle) ? "u" : undefined;
+		const c = quoteStyle.charCodeAt(0);
+		return c === 117 || c === 85 ? "u" : undefined;
 	}
 
 	/**
@@ -4596,10 +4631,12 @@ export class Parser {
 	 * @returns `"f"`, `"t"`, or `null` if the token is a plain/raw/bytes string.
 	 */
 	private getLiteralKind(tokenValue: string): "f" | "t" | null {
-		const [, prefix] = tokenValue.match(/^([fFrRbBuUtT]*)/) as [string, string];
-		const lowerPrefix = prefix.toLowerCase();
-		if (lowerPrefix.includes("f")) return "f";
-		if (lowerPrefix.includes("t")) return "t";
+		const prefixEnd = stringPrefixEnd(tokenValue);
+		for (let i = 0; i < prefixEnd; i++) {
+			const lower = tokenValue.charCodeAt(i) | 32;
+			if (lower === 102) return "f";
+			if (lower === 116) return "t";
+		}
 		return null;
 	}
 
@@ -5396,33 +5433,48 @@ export class Parser {
 			);
 		}
 
-		// `parseTestListWithStar` (not the lower-precedence `parseExpr`/
-		// `parseTestList`) is required so comparisons, boolean operators,
-		// conditional expressions, lambdas, the walrus operator, bare tuples,
-		// `yield`/`yield from`, and starred expressions (e.g. `f"{*x}"`) are
-		// all parsed rather than silently truncated at the first token a
-		// narrower entry point doesn't understand (e.g. `f"{a != b}"` would
-		// otherwise lose `!= b` entirely instead of producing a `Compare`).
-		const tempParser = new Parser("");
-		tempParser.barryAsFLUFL = this.barryAsFLUFL;
+		// Save parser state and reuse `this` (avoiding a throwaway `new Parser("")`
+		// and its redundant empty `Lexer` run). Re-entrant for nested f-strings.
+		const savedTokens = this.tokens;
+		const savedCurrent = this.current;
+		const savedIncludeComments = this.includeComments;
+		const savedLastLine = this.lastNonCommentTokenLine;
+		const savedTrailingSemi = this.trailingSemicolonSuiteEnd;
+
 		let expr: ExprNode;
+		let hasLeftover = false;
 		try {
-			tempParser.tokens = new Lexer(exprText, { implicitLineJoining: true })
-				.tokenize()
-				.filter((t) => t.type !== TokenType.COMMENT);
-			expr = tempParser.parseYieldOrStarExpressions();
-		} catch (_error) {
-			throw this.errorAt(
-				token,
-				"f-string: invalid syntax in interpolated expression",
-			);
+			try {
+				this.tokens = new Lexer(exprText, {
+					implicitLineJoining: true,
+					comments: false,
+				}).tokenize();
+				this.current = 0;
+				this.includeComments = false;
+				this.lastNonCommentTokenLine = 0;
+				this.trailingSemicolonSuiteEnd = undefined;
+				expr = this.parseYieldOrStarExpressions();
+			} catch (_error) {
+				throw this.errorAt(
+					token,
+					"f-string: invalid syntax in interpolated expression",
+				);
+			}
+
+			// The lexer always synthesizes a trailing `NEWLINE` before `EOF`
+			// (see `Lexer.tokenize`), which isn't leftover content — consume it
+			// before checking for anything real left over.
+			this.match(TokenType.NEWLINE);
+			hasLeftover = !this.isAtEnd();
+		} finally {
+			this.tokens = savedTokens;
+			this.current = savedCurrent;
+			this.includeComments = savedIncludeComments;
+			this.lastNonCommentTokenLine = savedLastLine;
+			this.trailingSemicolonSuiteEnd = savedTrailingSemi;
 		}
 
-		// The lexer always synthesizes a trailing `NEWLINE` before `EOF`
-		// (see `Lexer.tokenize`), which isn't leftover content — consume it
-		// before checking for anything real left over.
-		tempParser.match(TokenType.NEWLINE);
-		if (!tempParser.isAtEnd()) {
+		if (hasLeftover) {
 			throw this.errorAt(
 				token,
 				"f-string: invalid syntax in interpolated expression",
@@ -5435,16 +5487,14 @@ export class Parser {
 	// ==== Parser utilities ====
 
 	/**
-	 * Consumes the current token if it matches any of `types`.
-	 * @param types Token types to accept.
-	 * @returns `true` (and advances) if the current token matched one of `types`; otherwise `false`.
+	 * Consumes the current token if it matches `type`.
+	 * @param type Token type to accept.
+	 * @returns `true` (and advances) if the current token matched `type`; otherwise `false`.
 	 */
-	private match(...types: TokenType[]): boolean {
-		for (const type of types) {
-			if (this.check(type)) {
-				this.advance();
-				return true;
-			}
+	private match(type: TokenType): boolean {
+		if (this.peek().type === type) {
+			this.advance();
+			return true;
 		}
 		return false;
 	}
@@ -5455,9 +5505,7 @@ export class Parser {
 	 * @returns `true` if the current token matches `type`.
 	 */
 	private check(type: TokenType): boolean {
-		if (this.isAtEnd()) return false;
-		const token = this.peek();
-		return token.type === type;
+		return this.peek().type === type;
 	}
 
 	/**
@@ -5476,9 +5524,7 @@ export class Parser {
 	 * @returns `true` at end of input.
 	 */
 	private isAtEnd(): boolean {
-		// When parsing comments as statement nodes, check the actual current token
-		const token = this.peek();
-		return token.type === TokenType.EOF;
+		return this.peek().type === TokenType.EOF;
 	}
 
 	/**
@@ -5492,27 +5538,36 @@ export class Parser {
 	 * @returns The current non-comment token.
 	 */
 	private peek(): Token {
-		// Skip over comment tokens and collect them
-		let currentIndex = this.current;
-		while (this.tokens[currentIndex].type === TokenType.COMMENT) {
-			// Create comment node directly without using parseCommentStatement to avoid recursion
-			const commentToken = this.tokens[currentIndex];
-			const comment: Comment = {
-				nodeType: "Comment",
-				value: commentToken.value,
-				inline: commentToken.lineno === this.lastNonCommentTokenLine,
-				lineno: commentToken.lineno,
-				col_offset: commentToken.col_offset,
-				end_lineno: commentToken.end_lineno,
-				end_col_offset: commentToken.end_col_offset,
-			};
-			this.pendingComments.push(comment);
-			// Advance past this comment token
-			currentIndex++;
-			this.current = currentIndex;
+		const token = this.tokens[this.current];
+		if (token.type !== TokenType.COMMENT) {
+			return token;
 		}
+		return this.skipCommentsAndPeek();
+	}
 
-		return this.tokens[this.current];
+	/**
+	 * Slow path for {@link peek} when the current token is a `COMMENT`:
+	 * buffers all consecutive comment tokens into {@link pendingComments}
+	 * and returns the next non-comment token.
+	 */
+	private skipCommentsAndPeek(): Token {
+		let currentIndex = this.current;
+		let token = this.tokens[currentIndex];
+		while (token.type === TokenType.COMMENT) {
+			this.pendingComments.push({
+				nodeType: "Comment",
+				value: token.value,
+				inline: token.lineno === this.lastNonCommentTokenLine,
+				lineno: token.lineno,
+				col_offset: token.col_offset,
+				end_lineno: token.end_lineno,
+				end_col_offset: token.end_col_offset,
+			});
+			currentIndex++;
+			token = this.tokens[currentIndex];
+		}
+		this.current = currentIndex;
+		return token;
 	}
 
 	/**
@@ -5526,20 +5581,24 @@ export class Parser {
 
 	/**
 	 * Consumes and returns the current token, updating
-	 * {@link lastNonCommentTokenLine} when the consumed token isn't a
-	 * comment or newline (used to detect inline vs. standalone comments).
+	 * {@link lastNonCommentTokenLine} when comments are enabled and the
+	 * consumed token isn't a comment or newline (used to detect inline vs.
+	 * standalone comments).
 	 * @returns The token that was just consumed.
 	 */
 	private advance(): Token {
 		// Every call site checks/peeks the current token first, which is
 		// never EOF when advance() is reached, so the isAtEnd() guard other
 		// token-consuming helpers use isn't needed here.
-		this.current++;
-		const token = this.previous();
+		const token = this.tokens[this.current++];
 
-		// Track the line number of non-comment, non-newline tokens. The
-		// lexer always sets end_lineno, so no fallback to lineno is needed.
-		if (token.type !== TokenType.COMMENT && token.type !== TokenType.NEWLINE) {
+		// Track the line number of non-comment, non-newline tokens when
+		// comment attachment is enabled.
+		if (
+			this.includeComments &&
+			token.type !== TokenType.COMMENT &&
+			token.type !== TokenType.NEWLINE
+		) {
 			this.lastNonCommentTokenLine = token.end_lineno;
 		}
 
@@ -5616,24 +5675,22 @@ export class Parser {
 	 */
 	private advancePosition(pos: SourcePosition, text: string): SourcePosition {
 		let { lineno, col_offset } = pos;
-		for (let i = 0; i < text.length; i++) {
-			if (text[i] === "\n") {
-				lineno++;
-				col_offset = 0;
-				continue;
-			}
+		const len = text.length;
+		for (let i = 0; i < len; i++) {
 			const code = text.charCodeAt(i);
-			const prevCode = i > 0 ? text.charCodeAt(i - 1) : 0;
-			const isLowSurrogateOfPreviousPair =
-				code >= 0xdc00 &&
-				code <= 0xdfff &&
-				prevCode >= 0xd800 &&
-				prevCode <= 0xdbff;
-			// A surrogate pair's byte length is attributed entirely to its
-			// high half (by utf8LengthAt, which looks ahead to combine the
-			// pair); skip the low half here so it isn't double-counted.
-			if (!isLowSurrogateOfPreviousPair) {
-				col_offset += utf8LengthAt(text, i);
+			if (code < 0x80) {
+				if (code === 10) {
+					lineno++;
+					col_offset = 0;
+				} else {
+					col_offset++;
+				}
+			} else {
+				const bytes = utf8LengthAt(text, i);
+				col_offset += bytes;
+				if (bytes === 4) {
+					i++;
+				}
 			}
 		}
 		return { lineno, col_offset };
@@ -5669,11 +5726,13 @@ export class Parser {
 			rec.end_lineno += base.lineno - 1;
 		}
 
-		for (const key of Object.keys(rec)) {
+		for (const key in rec) {
 			if (key === "nodeType") continue;
 			const value = rec[key];
 			if (Array.isArray(value)) {
-				for (const item of value) this.shiftToSourcePosition(item, base);
+				for (let i = 0; i < value.length; i++) {
+					this.shiftToSourcePosition(value[i], base);
+				}
 			} else if (value && typeof value === "object") {
 				this.shiftToSourcePosition(value, base);
 			}
@@ -6196,11 +6255,12 @@ export function fixMissingLocations(node: ASTNode): ASTNode {
 		}
 
 		// Recursively fix child nodes
-		for (const [, value] of Object.entries(node)) {
+		for (const key in node) {
+			const value = node[key];
 			if (Array.isArray(value)) {
-				for (const item of value) {
+				for (let i = 0; i < value.length; i++) {
 					fix(
-						item,
+						value[i],
 						node.lineno || parentLineno,
 						node.col_offset || parentColOffset,
 						node.end_lineno || parentEndLineno,
@@ -6246,10 +6306,11 @@ export function incrementLineno(node: ASTNode, n: number = 1): ASTNode {
 		}
 
 		// Recursively increment child nodes
-		for (const [, value] of Object.entries(node)) {
+		for (const key in node) {
+			const value = node[key];
 			if (Array.isArray(value)) {
-				for (const item of value) {
-					increment(item);
+				for (let i = 0; i < value.length; i++) {
+					increment(value[i]);
 				}
 			} else if (value && typeof value === "object") {
 				increment(value);

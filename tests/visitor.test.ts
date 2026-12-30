@@ -73,6 +73,28 @@ describe("walk", () => {
 		const types = Array.from(walk(globalStmt)).map((n) => n.nodeType);
 		expect(types).toEqual(["Global"]);
 	});
+
+	it("preserves exact pre-order across multiple sibling subtrees", () => {
+		const tree = parseCode("a = 1 + 2\nb = 3 * 4\n");
+		const types = Array.from(walk(tree)).map((n) => n.nodeType);
+		expect(types).toEqual([
+			"Module",
+			"Assign",
+			"Name",
+			"Store",
+			"BinOp",
+			"Constant",
+			"Add",
+			"Constant",
+			"Assign",
+			"Name",
+			"Store",
+			"BinOp",
+			"Constant",
+			"Mult",
+			"Constant",
+		]);
+	});
 });
 
 describe("NodeVisitor", () => {

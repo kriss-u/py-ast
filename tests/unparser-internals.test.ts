@@ -334,6 +334,17 @@ describe("Unparser Internals", () => {
 			};
 			expect(unparse(mod)).toBe("def f():\n    pass");
 		});
+
+		test("container node with null entries in an array field does not crash indent detection", () => {
+			const mod = {
+				nodeType: "Module",
+				body: [ast.Expr(ast.Constant(1))],
+				type_ignores: [null],
+				lineno: 1,
+				col_offset: 0,
+			} as unknown as Module;
+			expect(unparse(mod)).toBe("1");
+		});
 	});
 
 	describe("F-string conversion codes outside the known set", () => {
@@ -377,6 +388,17 @@ describe("Unparser Internals", () => {
 				col_offset: 0,
 			};
 			expect(unparse(node)).toBe('"hi"');
+		});
+
+		test("terminates cleanly on a hand-built quote_style without quote delimiters", () => {
+			const node: Constant = {
+				nodeType: "Constant",
+				value: "hi",
+				quote_style: "r",
+				lineno: 1,
+				col_offset: 0,
+			};
+			expect(unparse(node)).toBe("rhi");
 		});
 	});
 

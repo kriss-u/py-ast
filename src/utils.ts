@@ -44,7 +44,8 @@ export function getDocstring(node: ASTNodeUnion): string | null {
  */
 // biome-ignore lint/suspicious/noExplicitAny: Generator yields node field values which can be any type
 export function* iterFields(node: ASTNodeUnion): Generator<[string, any]> {
-	for (const [key, value] of Object.entries(node)) {
+	const rec = node as unknown as Record<string, unknown>;
+	for (const key in rec) {
 		if (
 			key !== "nodeType" &&
 			key !== "lineno" &&
@@ -52,7 +53,7 @@ export function* iterFields(node: ASTNodeUnion): Generator<[string, any]> {
 			key !== "end_lineno" &&
 			key !== "end_col_offset"
 		) {
-			yield [key, value];
+			yield [key, rec[key]];
 		}
 	}
 }

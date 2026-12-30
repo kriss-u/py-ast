@@ -5,6 +5,12 @@
 
 import type { ASTNodeUnion } from "./types.js";
 
+/** Cached `visit<NodeType>` method names keyed by `nodeType`, avoiding per-visit string allocation. */
+const CAMEL_VISIT_NAMES: Record<string, string> = Object.create(null);
+
+/** Cached `visit_<NodeType>` method names keyed by `nodeType`, avoiding per-visit string allocation. */
+const SNAKE_VISIT_NAMES: Record<string, string> = Object.create(null);
+
 /**
  * Recursively walks an AST node and all of its descendants, yielding each
  * node in pre-order (a node is yielded before its children).
@@ -25,27 +31,43 @@ import type { ASTNodeUnion } from "./types.js";
  * }
  * ```
  */
-export function walk(node: ASTNodeUnion): Generator<ASTNodeUnion> {
-	function* walkNode(current: ASTNodeUnion): Generator<ASTNodeUnion> {
+export function* walk(node: ASTNodeUnion): Generator<ASTNodeUnion> {
+	// Iterative explicit-stack traversal yields the exact same pre-order as
+	// recursive `yield*` while allocating a single generator instance and no
+	// `Object.entries()` arrays.
+	const stack: ASTNodeUnion[] = [node];
+
+	while (stack.length > 0) {
+		const current = stack.pop() as ASTNodeUnion;
 		yield current;
 
-		// Visit all child nodes
-		for (const [key, value] of Object.entries(current)) {
+		const baseLen = stack.length;
+		const rec = current as unknown as Record<string, unknown>;
+
+		for (const key in rec) {
 			if (key === "nodeType") continue;
+			const value = rec[key];
 
 			if (Array.isArray(value)) {
-				for (const item of value) {
+				for (let i = 0; i < value.length; i++) {
+					const item = value[i];
 					if (item && typeof item === "object" && "nodeType" in item) {
-						yield* walkNode(item as ASTNodeUnion);
+						stack.push(item as ASTNodeUnion);
 					}
 				}
 			} else if (value && typeof value === "object" && "nodeType" in value) {
-				yield* walkNode(value as ASTNodeUnion);
+				stack.push(value as ASTNodeUnion);
 			}
 		}
-	}
 
-	return walkNode(node);
+		// Reverse the newly pushed children in place so `stack.pop()` visits
+		// them in original property/array order.
+		for (let lo = baseLen, hi = stack.length - 1; lo < hi; lo++, hi--) {
+			const tmp = stack[lo];
+			stack[lo] = stack[hi];
+			stack[hi] = tmp;
+		}
+	}
 }
 
 /**
@@ -87,18 +109,28 @@ export class NodeVisitor {
 	 */
 	// biome-ignore lint/suspicious/noExplicitAny: Visitor pattern requires dynamic return types
 	visit(node: ASTNodeUnion): any {
-		const methodName = `visit${node.nodeType}`;
-		const methodNameUnderscore = `visit_${node.nodeType}`;
-
-		const method =
-			// biome-ignore lint/suspicious/noExplicitAny: Dynamic method lookup requires any
-			(this as any)[methodName] || (this as any)[methodNameUnderscore];
-
-		if (method && typeof method === "function") {
-			return method.call(this, node);
-		} else {
-			return this.genericVisit(node);
+		const nodeType = node.nodeType;
+		let camelName = CAMEL_VISIT_NAMES[nodeType];
+		if (camelName === undefined) {
+			camelName = `visit${nodeType}`;
+			CAMEL_VISIT_NAMES[nodeType] = camelName;
 		}
+		// biome-ignore lint/suspicious/noExplicitAny: Dynamic method lookup requires any
+		const self = this as any;
+		let method = self[camelName];
+		if (!method) {
+			let snakeName = SNAKE_VISIT_NAMES[nodeType];
+			if (snakeName === undefined) {
+				snakeName = `visit_${nodeType}`;
+				SNAKE_VISIT_NAMES[nodeType] = snakeName;
+			}
+			method = self[snakeName];
+		}
+
+		if (typeof method === "function") {
+			return method.call(this, node);
+		}
+		return this.genericVisit(node);
 	}
 
 	/**
@@ -112,11 +144,14 @@ export class NodeVisitor {
 	 * @param node - The AST node whose children should be visited.
 	 */
 	genericVisit(node: ASTNodeUnion): void {
-		for (const [key, value] of Object.entries(node)) {
+		const rec = node as unknown as Record<string, unknown>;
+		for (const key in rec) {
 			if (key === "nodeType") continue;
+			const value = rec[key];
 
 			if (Array.isArray(value)) {
-				for (const item of value) {
+				for (let i = 0; i < value.length; i++) {
+					const item = value[i];
 					if (item && typeof item === "object" && "nodeType" in item) {
 						this.visit(item as ASTNodeUnion);
 					}
@@ -169,14 +204,17 @@ export class NodeTransformer extends NodeVisitor {
 	genericVisit(node: ASTNodeUnion): ASTNodeUnion {
 		// biome-ignore lint/suspicious/noExplicitAny: Generic node cloning requires any for dynamic properties
 		const newNode = { ...node } as any;
+		const rec = node as unknown as Record<string, unknown>;
 
-		for (const [key, value] of Object.entries(node)) {
+		for (const key in rec) {
 			if (key === "nodeType") continue;
+			const value = rec[key];
 
 			if (Array.isArray(value)) {
 				// biome-ignore lint/suspicious/noExplicitAny: Array can contain various AST node types
 				const newArray: any[] = [];
-				for (const item of value) {
+				for (let i = 0; i < value.length; i++) {
+					const item = value[i];
 					if (item && typeof item === "object" && "nodeType" in item) {
 						const result = this.visit(item as ASTNodeUnion);
 						if (result !== null && result !== undefined) {
@@ -192,8 +230,7 @@ export class NodeTransformer extends NodeVisitor {
 				}
 				newNode[key] = newArray;
 			} else if (value && typeof value === "object" && "nodeType" in value) {
-				const result = this.visit(value as ASTNodeUnion);
-				newNode[key] = result;
+				newNode[key] = this.visit(value as ASTNodeUnion);
 			}
 		}
 

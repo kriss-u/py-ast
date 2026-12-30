@@ -205,6 +205,27 @@ const KEYWORDS = new Map<string, TokenType>([
 	["yield", TokenType.YIELD],
 ]);
 
+/** Valid case-folded Python string literal prefixes. */
+const STRING_PREFIXES = new Set([
+	"f",
+	"r",
+	"b",
+	"u",
+	"t",
+	"fr",
+	"rf",
+	"br",
+	"rb",
+	"tr",
+	"rt",
+]);
+
+/** Precompiled Unicode identifier start matcher (used only for non-ASCII code points). */
+const ID_START_RE = /^\p{ID_Start}$/u;
+
+/** Precompiled Unicode identifier continuation matcher (used only for non-ASCII code points). */
+const ID_CONTINUE_RE = /^\p{ID_Continue}$/u;
+
 /**
  * Returns the number of bytes `codePoint` takes when encoded as UTF-8,
  * matching CPython's `col_offset`/`end_col_offset`, which count UTF-8 bytes
@@ -232,14 +253,28 @@ export function utf8Length(codePoint: number): number {
  */
 export function utf8LengthAt(text: string, index: number): number {
 	const code = text.charCodeAt(index);
+	if (code < 0x80) return 1;
 	if (code >= 0xd800 && code <= 0xdbff) {
 		const low = text.charCodeAt(index + 1);
 		if (low >= 0xdc00 && low <= 0xdfff) {
-			const codePoint = (code - 0xd800) * 0x400 + (low - 0xdc00) + 0x10000;
-			return utf8Length(codePoint);
+			return 4;
 		}
 	}
 	return utf8Length(code);
+}
+
+/** Returns whether an ASCII character code is a decimal digit (`0`-`9`). */
+function isDigitCode(code: number): boolean {
+	return code >= 48 && code <= 57;
+}
+
+/** Returns whether an ASCII character code is a hexadecimal digit (`0`-`9`, `a`-`f`, `A`-`F`). */
+function isHexDigitCode(code: number): boolean {
+	return (
+		(code >= 48 && code <= 57) ||
+		(code >= 97 && code <= 102) ||
+		(code >= 65 && code <= 70)
+	);
 }
 
 /**
@@ -268,6 +303,8 @@ export class Lexer {
 	private braceLevel = 0;
 	/** Whether the whole source behaves as if inside brackets (see the constructor's `options`). */
 	private implicitLineJoining: boolean;
+	/** Whether `#` comments should be emitted as `COMMENT` tokens (`true`) or skipped (`false`). */
+	private includeComments: boolean;
 
 	/**
 	 * @param source - The full Python source text to tokenize. Line endings
@@ -276,15 +313,24 @@ export class Lexer {
 	 * literals), so indentation tracking isn't thrown off by `\r` and
 	 * `lineno`/`col_offset` land where CPython puts them regardless of the
 	 * source file's original line-ending style.
-	 * @param options - `implicitLineJoining` makes the whole source behave as
-	 * if it were inside brackets, so newlines and indentation are never
-	 * significant. This is how CPython treats the expression in an
-	 * f-string/t-string replacement field, which can span lines freely.
+	 * @param options - Optional lexer behavior flags:
+	 *   - `implicitLineJoining`: makes the whole source behave as if it were
+	 *     inside brackets, so newlines and indentation are never significant
+	 *     (used for f-string/t-string replacement fields).
+	 *   - `comments`: whether to emit `COMMENT` tokens (defaults to `true`).
+	 *     Setting `false` skips comment token allocation while preserving
+	 *     exact line/column tracking for all subsequent tokens.
 	 */
-	constructor(source: string, options: { implicitLineJoining?: boolean } = {}) {
-		this.source = source.replace(/\r\n?/g, "\n");
+	constructor(
+		source: string,
+		options: { implicitLineJoining?: boolean; comments?: boolean } = {},
+	) {
+		this.source = source.includes("\r")
+			? source.replace(/\r\n?/g, "\n")
+			: source;
 		this.position = { line: 1, column: 0, index: 0 };
 		this.implicitLineJoining = options.implicitLineJoining ?? false;
+		this.includeComments = options.comments ?? true;
 	}
 
 	/** Whether newlines and indentation are currently insignificant (implicit line joining). */
@@ -318,7 +364,37 @@ export class Lexer {
 		this.bracketLevel = 0;
 		this.braceLevel = 0;
 
-		while (this.position.index < this.source.length) {
+		const source = this.source;
+		const len = source.length;
+
+		while (this.position.index < len) {
+			if (this.atLineStart) {
+				if (source.charCodeAt(this.position.index) === 10) {
+					this.scanNewline();
+					continue;
+				}
+				this.scanIndentation();
+				this.atLineStart = false;
+				if (this.position.index >= len) {
+					break;
+				}
+			}
+
+			// Skip inline whitespace runs (spaces, tabs, form feeds) in one pass.
+			let i = this.position.index;
+			while (i < len) {
+				const ws = source.charCodeAt(i);
+				if (ws !== 32 && ws !== 9 && ws !== 12) break;
+				i++;
+			}
+			if (i > this.position.index) {
+				this.position.column += i - this.position.index;
+				this.position.index = i;
+				if (i >= len) {
+					break;
+				}
+			}
+
 			this.scanToken();
 		}
 
@@ -347,74 +423,53 @@ export class Lexer {
 	}
 
 	/**
-	 * Scans and emits exactly one token (or handles one piece of
-	 * line-start/whitespace state) starting at the current position.
-	 *
-	 * Dispatches to the appropriate specialized `scan*` method based on the
-	 * current character, checking for f-string prefixes before falling back
-	 * to generic identifier scanning.
+	 * Scans and emits one token starting at the current non-whitespace
+	 * position (with line-start indentation already handled).
 	 */
 	private scanToken(): void {
-		const c = this.peek();
+		const source = this.source;
+		const i = this.position.index;
+		const code = source.charCodeAt(i);
 
-		if (c === "\n") {
+		if (code === 10) {
 			this.scanNewline();
 			return;
 		}
 
-		if (this.atLineStart) {
-			this.scanIndentation();
-			this.atLineStart = false;
-			// After scanning indentation, we need to scan the token at the current position
-			// So we recursively call scanToken to handle the actual token
-			if (this.position.index < this.source.length) {
-				this.scanToken();
-			}
-			return;
-		}
-
-		// Skip whitespace (except newlines)
-		if (c === " " || c === "\t" || c === "\r" || c === "\f") {
-			this.advance();
-			return;
-		}
-
 		// Comments
-		if (c === "#") {
+		if (code === 35) {
 			this.scanComment();
 			return;
 		}
 
 		// String literals
-		if (c === '"' || c === "'") {
-			this.scanString();
+		if (code === 34 || code === 39) {
+			this.scanQuotedString(i, this.position.line, this.position.column, true);
 			return;
 		}
 
 		// Numbers
-		if (this.isDigit(c)) {
+		if (isDigitCode(code)) {
 			this.scanNumber();
 			return;
 		}
 
-		// Leading-dot float literals (e.g. `.5`)
-		if (c === "." && this.isDigit(this.peekNext())) {
-			this.scanNumber();
-			return;
-		}
-
-		// Identifiers and keywords - check for f-strings/t-strings first
-		if (this.isAlpha(this.peekCodePoint()) || c === "_") {
+		// Identifiers, keywords, and prefixed string literals.
+		// Fast-path ASCII [a-zA-Z_] before consulting the Unicode ID_Start regex.
+		if (
+			(code >= 97 && code <= 122) ||
+			(code >= 65 && code <= 90) ||
+			code === 95 ||
+			(code >= 128 && this.isUnicodeIdStart(i))
+		) {
 			// Check for a bare `f"..."` or `t"..."` (single-letter prefix
 			// immediately followed by a quote); multi-character prefix
 			// combos (`rf`, `tr`, etc.) fall through to scanIdentifier.
-			if (
-				(c.toLowerCase() === "f" || c.toLowerCase() === "t") &&
-				this.position.index + 1 < this.source.length
-			) {
-				const nextChar = this.peekNext();
-				if (nextChar === '"' || nextChar === "'") {
-					this.scanInterpolatedStringLiteral(c);
+			const lowerCode = code | 32;
+			if (lowerCode === 102 || lowerCode === 116) {
+				const nextCode = source.charCodeAt(i + 1);
+				if (nextCode === 34 || nextCode === 39) {
+					this.scanInterpolatedStringLiteral(source[i]);
 					return;
 				}
 			}
@@ -422,26 +477,7 @@ export class Lexer {
 			return;
 		}
 
-		// Three-character operators (check before two-character to avoid conflicts)
-		const threeChar = this.source.slice(
-			this.position.index,
-			this.position.index + 3,
-		);
-		if (this.scanThreeCharOperator(threeChar)) {
-			return;
-		}
-
-		// Two-character operators
-		const twoChar = this.source.slice(
-			this.position.index,
-			this.position.index + 2,
-		);
-		if (this.scanTwoCharOperator(twoChar)) {
-			return;
-		}
-
-		// Single-character operators and delimiters
-		this.scanSingleCharOperator(c);
+		this.scanOperator(code);
 	}
 
 	/**
@@ -451,11 +487,14 @@ export class Lexer {
 	 * lexer as being at the start of a new line so indentation is rescanned.
 	 */
 	private scanNewline(): void {
-		const start = { ...this.position }; // Create a copy
-		this.advance(); // consume '\n'
+		const startLine = this.position.line;
+		const startCol = this.position.column;
+		this.position.index++;
+		this.position.line++;
+		this.position.column = 0;
 
 		if (!this.insideBrackets()) {
-			this.addTokenAt(TokenType.NEWLINE, "\n", start);
+			this.addTokenAt(TokenType.NEWLINE, "\n", startLine, startCol);
 		}
 
 		this.atLineStart = true;
@@ -474,37 +513,54 @@ export class Lexer {
 	 *   the indent stack (inconsistent indentation).
 	 */
 	private scanIndentation(): void {
+		const source = this.source;
+		const len = source.length;
+		let i = this.position.index;
+		let line = this.position.line;
+		let col = this.position.column;
 		let indent = 0;
 		// Mirrors CPython's tokenizer: indentation can't be split across
 		// physical lines, so the column of the first line-start `\`
 		// continuation decides the level — unless that column is 0, in which
 		// case counting carries on into the continued line.
 		let continuationIndent = 0;
-		while (this.position.index < this.source.length) {
-			const c = this.peek();
-			if (c === " ") {
+
+		while (i < len) {
+			const code = source.charCodeAt(i);
+			if (code === 32) {
 				indent++;
-				this.advance();
-			} else if (c === "\t") {
+				col++;
+				i++;
+			} else if (code === 9) {
 				indent += 8; // Tab counts as 8 spaces
-				this.advance();
-			} else if (c === "\f") {
+				col++;
+				i++;
+			} else if (code === 12) {
 				// A form feed resets the column count, as in CPython.
 				indent = 0;
-				this.advance();
-			} else if (c === "\\" && this.peekNext() === "\n") {
+				col++;
+				i++;
+			} else if (code === 92 && source.charCodeAt(i + 1) === 10) {
 				continuationIndent ||= indent;
-				this.advance();
-				this.advance();
+				i += 2;
+				line++;
+				col = 0;
 			} else {
 				break;
 			}
 		}
+
+		this.position.index = i;
+		this.position.line = line;
+		this.position.column = col;
 		indent = continuationIndent || indent;
 
 		// Skip empty lines and comment-only lines
-		const c = this.peek();
-		if (c === "\n" || c === "#" || this.position.index >= this.source.length) {
+		if (i >= len) {
+			return;
+		}
+		const nextCode = source.charCodeAt(i);
+		if (nextCode === 10 || nextCode === 35) {
 			return;
 		}
 
@@ -535,105 +591,147 @@ export class Lexer {
 
 	/**
 	 * Consumes a `#` comment through the end of the current line (exclusive
-	 * of the trailing newline) and emits a `COMMENT` token.
+	 * of the trailing newline) and emits a `COMMENT` token when
+	 * {@link includeComments} is enabled.
 	 */
 	private scanComment(): void {
-		const start = { ...this.position }; // Create a copy
-		this.advance(); // consume '#'
+		const startIndex = this.position.index;
+		const startLine = this.position.line;
+		const startCol = this.position.column;
+		const nlIndex = this.source.indexOf("\n", startIndex + 1);
+		const endIndex = nlIndex === -1 ? this.source.length : nlIndex;
 
-		let value = "#";
-		while (this.position.index < this.source.length && this.peek() !== "\n") {
-			value += this.peek();
-			this.advance();
+		this.advanceTo(endIndex);
+
+		if (this.includeComments) {
+			this.addTokenAt(
+				TokenType.COMMENT,
+				this.source.slice(startIndex, endIndex),
+				startLine,
+				startCol,
+			);
 		}
-
-		this.addTokenAt(TokenType.COMMENT, value, start);
 	}
 
 	/**
-	 * Scans a single- or triple-quoted string literal (`'...'`, `"..."`,
-	 * `'''...'''`, `"""..."""`) with no prefix, starting at the opening
-	 * quote. Escape sequences are copied through verbatim without
-	 * interpretation (unparsing/interpretation happens elsewhere).
+	 * Scans a single- or triple-quoted non-interpolated string literal
+	 * starting at its opening quote, emitting a single `STRING` token sliced
+	 * from `startIndex` (which precedes any prefix such as `r`/`b`/`u`).
 	 *
+	 * @param startIndex - Source index where the literal (including prefix) begins.
+	 * @param startLine - 1-based line where the literal begins.
+	 * @param startCol - 0-based UTF-8 column where the literal begins.
+	 * @param throwOnEof - Whether reaching end of source without a closing
+	 *   quote throws (`true` for plain strings; `false` for prefixed strings,
+	 *   preserving existing lexer behavior).
 	 * @throws {Error} If a single-quoted string contains a raw newline, or
-	 *   if the string is unterminated at end of source.
+	 *   if `throwOnEof` is `true` and the string is unterminated at EOF.
 	 */
-	private scanString(): void {
-		const start = { ...this.position }; // Create a copy
-		const quote = this.peek();
-		this.advance(); // consume opening quote
+	private scanQuotedString(
+		startIndex: number,
+		startLine: number,
+		startCol: number,
+		throwOnEof: boolean,
+	): void {
+		const source = this.source;
+		const len = source.length;
+		let i = this.position.index;
+		let line = this.position.line;
+		let col = this.position.column;
 
-		// Check for triple quotes
-		const isTripleQuote = this.peek() === quote && this.peekNext() === quote;
-		if (isTripleQuote) {
-			this.advance(); // consume second quote
-			this.advance(); // consume third quote
-		}
-
-		let value = quote;
-		if (isTripleQuote) {
-			value += quote + quote;
-		}
+		const quoteCode = source.charCodeAt(i);
+		const isTripleQuote =
+			source.charCodeAt(i + 1) === quoteCode &&
+			source.charCodeAt(i + 2) === quoteCode;
+		const openLen = isTripleQuote ? 3 : 1;
+		i += openLen;
+		col += openLen;
 
 		let stringClosed = false;
 
-		while (this.position.index < this.source.length) {
-			const c = this.peek();
+		while (i < len) {
+			const code = source.charCodeAt(i);
 
-			if (c === "\\") {
-				value += c;
-				this.advance();
-				if (this.position.index < this.source.length) {
-					value += this.peek();
-					this.advance();
+			if (code < 0x80) {
+				if (code === 92) {
+					// Backslash escape: skip '\' and any ASCII char right after it
+					// (non-ASCII chars cannot close a string or be '\n'/'\\', so
+					// letting the next iteration handle them preserves exact UTF-8
+					// byte offsets without duplicating surrogate logic).
+					i++;
+					col++;
+					if (i < len) {
+						const escaped = source.charCodeAt(i);
+						if (escaped === 10) {
+							line++;
+							col = 0;
+							i++;
+						} else if (escaped < 0x80) {
+							col++;
+							i++;
+						}
+					}
+					continue;
 				}
-				continue;
-			}
 
-			if (isTripleQuote) {
-				if (
-					c === quote &&
-					this.peekNext() === quote &&
-					this.peek(2) === quote
-				) {
-					value += quote + quote + quote;
-					this.advance(); // consume first quote
-					this.advance(); // consume second quote
-					this.advance(); // consume third quote
-					stringClosed = true;
-					break;
+				if (code === quoteCode) {
+					if (isTripleQuote) {
+						if (
+							source.charCodeAt(i + 1) === quoteCode &&
+							source.charCodeAt(i + 2) === quoteCode
+						) {
+							i += 3;
+							col += 3;
+							stringClosed = true;
+							break;
+						}
+					} else {
+						i++;
+						col++;
+						stringClosed = true;
+						break;
+					}
+				} else if (code === 10) {
+					if (!isTripleQuote) {
+						this.position.index = i;
+						this.position.line = line;
+						this.position.column = col;
+						throw new Error(`Unterminated string literal at line ${line}`);
+					}
+					line++;
+					col = 0;
+					i++;
+					continue;
 				}
+
+				i++;
+				col++;
 			} else {
-				if (c === quote) {
-					value += quote;
-					this.advance();
-					stringClosed = true;
-					break;
-				}
-				if (c === "\n") {
-					throw new Error(
-						`Unterminated string literal at line ${this.position.line}`,
-					);
-				}
+				const bytes = utf8LengthAt(source, i);
+				col += bytes;
+				i += bytes === 4 ? 2 : 1;
 			}
-
-			value += c;
-			this.advance();
 		}
 
-		// If we reached end of source without closing the string, it's an error
-		if (!stringClosed) {
+		this.position.index = i;
+		this.position.line = line;
+		this.position.column = col;
+
+		if (throwOnEof && !stringClosed) {
 			if (isTripleQuote) {
 				throw new Error(
-					`Unterminated triple-quoted string literal at line ${start.line}`,
+					`Unterminated triple-quoted string literal at line ${startLine}`,
 				);
-			} else {
-				throw new Error(`Unterminated string literal at line ${start.line}`);
 			}
+			throw new Error(`Unterminated string literal at line ${startLine}`);
 		}
 
-		this.addTokenAt(TokenType.STRING, value, start);
+		this.addTokenAt(
+			TokenType.STRING,
+			source.slice(startIndex, i),
+			startLine,
+			startCol,
+		);
 	}
 
 	/**
@@ -648,9 +746,12 @@ export class Lexer {
 	 * @throws {Error} If the literal is unterminated.
 	 */
 	private scanInterpolatedStringLiteral(prefixChar: string): void {
-		const start = { ...this.position };
-		this.advance();
-		this.scanInterpolatedRest(prefixChar, start);
+		const startIndex = this.position.index;
+		const startLine = this.position.line;
+		const startCol = this.position.column;
+		this.position.index++;
+		this.position.column++;
+		this.scanInterpolatedRest(prefixChar, startIndex, startLine, startCol);
 	}
 
 	/**
@@ -661,11 +762,18 @@ export class Lexer {
 	 * strings, comments, and format specs inside replacement fields (PEP 701).
 	 *
 	 * @param prefix The literal's prefix letters (e.g. `"f"`, `"rT"`).
-	 * @param start The position where the prefix began.
+	 * @param startIndex Source index where the prefix began.
+	 * @param startLine 1-based line where the prefix began.
+	 * @param startCol 0-based UTF-8 column where the prefix began.
 	 * @throws {Error} If the literal is unterminated (end of source, a raw
 	 *   newline in a single-quoted literal's text, or an unclosed field).
 	 */
-	private scanInterpolatedRest(prefix: string, start: Position): void {
+	private scanInterpolatedRest(
+		prefix: string,
+		startIndex: number,
+		startLine: number,
+		startCol: number,
+	): void {
 		const ctx = quoteContextAt(this.source, this.position.index, prefix);
 		const literalKind = /t/i.test(prefix) ? "t-string" : "f-string";
 		const end = scanInterpolatedBody(
@@ -676,14 +784,15 @@ export class Lexer {
 		if (end === -1) {
 			const tripleQuoted = ctx.triple ? "triple-quoted " : "";
 			throw new Error(
-				`Unterminated ${tripleQuoted}${literalKind} literal at line ${start.line}`,
+				`Unterminated ${tripleQuoted}${literalKind} literal at line ${startLine}`,
 			);
 		}
-		while (this.position.index < end) this.advance();
+		this.advanceTo(end);
 		this.addTokenAt(
 			TokenType.STRING,
-			this.source.slice(start.index, end),
-			start,
+			this.source.slice(startIndex, end),
+			startLine,
+			startCol,
 		);
 	}
 
@@ -699,569 +808,543 @@ export class Lexer {
 	 * matching Python's numeric literal grammar.
 	 */
 	private scanNumber(): void {
-		const start = { ...this.position }; // Create a copy
-		let value = "";
+		const source = this.source;
+		const len = source.length;
+		const startIndex = this.position.index;
+		const startLine = this.position.line;
+		const startCol = this.position.column;
+		let i = startIndex;
+		let hasUnderscore = false;
 
-		// Handle different number formats (decimal, hex, octal, binary)
-		if (this.peek() === "0" && this.position.index + 1 < this.source.length) {
-			const next = this.peekNext().toLowerCase();
-			if (next === "x" || next === "o" || next === "b") {
-				value += this.peek(); // '0'
-				this.advance();
-				value += this.peek(); // 'x', 'o', or 'b'
-				this.advance();
-
-				const isHex = next === "x";
-				const isOctal = next === "o";
-				const isBinary = next === "b";
-
-				while (this.position.index < this.source.length) {
-					const c = this.peek().toLowerCase();
+		// Handle hex (0x), octal (0o), and binary (0b) integer literals
+		if (source.charCodeAt(i) === 48 && i + 1 < len) {
+			const baseCode = source.charCodeAt(i + 1) | 32;
+			if (baseCode === 120 || baseCode === 111 || baseCode === 98) {
+				i += 2;
+				while (i < len) {
+					const c = source.charCodeAt(i);
 					if (
-						(isHex && this.isHexDigit(c)) ||
-						(isOctal && this.isOctalDigit(c)) ||
-						(isBinary && this.isBinaryDigit(c))
+						(baseCode === 120 && isHexDigitCode(c)) ||
+						(baseCode === 111 && c >= 48 && c <= 55) ||
+						(baseCode === 98 && (c === 48 || c === 49))
 					) {
-						value += this.peek();
-						this.advance();
-					} else if (c === "_") {
-						// Skip underscores in numbers
-						this.advance();
+						i++;
+					} else if (c === 95) {
+						hasUnderscore = true;
+						i++;
 					} else {
 						break;
 					}
 				}
-
-				this.addTokenAt(TokenType.NUMBER, value, start);
+				this.position.index = i;
+				this.position.column = startCol + (i - startIndex);
+				const raw = source.slice(startIndex, i);
+				this.addTokenAt(
+					TokenType.NUMBER,
+					hasUnderscore ? raw.replace(/_/g, "") : raw,
+					startLine,
+					startCol,
+				);
 				return;
 			}
 		}
 
-		// Regular decimal number
-		while (
-			this.position.index < this.source.length &&
-			(this.isDigit(this.peek()) || this.peek() === "_")
-		) {
-			if (this.peek() !== "_") {
-				value += this.peek();
+		// Regular decimal integer part
+		while (i < len) {
+			const c = source.charCodeAt(i);
+			if (isDigitCode(c)) {
+				i++;
+			} else if (c === 95) {
+				hasUnderscore = true;
+				i++;
+			} else {
+				break;
 			}
-			this.advance();
 		}
 
 		// Handle decimal point. A digit before the dot means the dot always
 		// starts a fractional part, even with no digits after it (e.g. `5.`);
 		// a digit is only required after the dot when there were no digits
-		// before it (handled by the leading-dot dispatch in `scanToken`).
+		// before it (handled by the leading-dot dispatch in `scanOperator`).
 		if (
-			this.peek() === "." &&
-			(value.length > 0 || this.isDigit(this.peekNext()))
+			source.charCodeAt(i) === 46 &&
+			(i > startIndex || isDigitCode(source.charCodeAt(i + 1)))
 		) {
-			value += this.peek();
-			this.advance();
-
-			while (
-				this.position.index < this.source.length &&
-				(this.isDigit(this.peek()) || this.peek() === "_")
-			) {
-				if (this.peek() !== "_") {
-					value += this.peek();
+			i++;
+			while (i < len) {
+				const c = source.charCodeAt(i);
+				if (isDigitCode(c)) {
+					i++;
+				} else if (c === 95) {
+					hasUnderscore = true;
+					i++;
+				} else {
+					break;
 				}
-				this.advance();
 			}
 		}
 
 		// Leave an adjacent "else" intact (e.g. 1 if 0else 2).
-		if (this.peek().toLowerCase() === "e" && /[0-9+-]/.test(this.peekNext())) {
-			value += this.peek();
-			this.advance();
-
-			if (this.peek() === "+" || this.peek() === "-") {
-				value += this.peek();
-				this.advance();
-			}
-
-			while (
-				this.position.index < this.source.length &&
-				(this.isDigit(this.peek()) || this.peek() === "_")
-			) {
-				if (this.peek() !== "_") {
-					value += this.peek();
+		if ((source.charCodeAt(i) | 32) === 101) {
+			const next = source.charCodeAt(i + 1);
+			if (isDigitCode(next) || next === 43 || next === 45) {
+				i++;
+				if (next === 43 || next === 45) {
+					i++;
 				}
-				this.advance();
+				while (i < len) {
+					const c = source.charCodeAt(i);
+					if (isDigitCode(c)) {
+						i++;
+					} else if (c === 95) {
+						hasUnderscore = true;
+						i++;
+					} else {
+						break;
+					}
+				}
 			}
 		}
 
-		// Handle complex numbers
-		if (this.peek().toLowerCase() === "j") {
-			value += this.peek();
-			this.advance();
+		// Handle complex number suffix (`j`/`J`)
+		if ((source.charCodeAt(i) | 32) === 106) {
+			i++;
 		}
 
-		this.addTokenAt(TokenType.NUMBER, value, start);
+		this.position.index = i;
+		this.position.column = startCol + (i - startIndex);
+		const raw = source.slice(startIndex, i);
+		this.addTokenAt(
+			TokenType.NUMBER,
+			hasUnderscore ? raw.replace(/_/g, "") : raw,
+			startLine,
+			startCol,
+		);
 	}
 
 	/**
 	 * Scans an identifier or keyword starting at the current position.
 	 *
 	 * If the scanned word is a recognized string prefix (`r`, `b`, `u`,
-	 * `fr`, `rf`, `br`, `rb` — case-insensitive) immediately followed by a
-	 * quote character, delegates to {@link scanPrefixedString} instead of
-	 * emitting a `NAME`/keyword token, since it's actually the prefix of a
-	 * string literal. Otherwise emits the matching keyword token type from
-	 * {@link KEYWORDS}, or `NAME` if the word isn't a keyword.
+	 * `fr`, `rf`, `br`, `rb`, `tr`, `rt` — case-insensitive) immediately
+	 * followed by a quote character, delegates to {@link scanPrefixedString}
+	 * instead of emitting a `NAME`/keyword token, since it's actually the
+	 * prefix of a string literal. Otherwise emits the matching keyword token
+	 * type from {@link KEYWORDS}, or `NAME` if the word isn't a keyword.
 	 */
 	private scanIdentifier(): void {
-		const start = { ...this.position }; // Create a copy
-		let value = "";
+		const source = this.source;
+		const len = source.length;
+		const startIndex = this.position.index;
+		const startLine = this.position.line;
+		const startCol = this.position.column;
+		let i = startIndex;
+		let col = startCol;
+		let hasNonAscii = false;
 
-		while (this.isAlphaNumeric(this.peekCodePoint())) {
-			const codePoint = this.peekCodePoint();
-			value += codePoint;
-			for (let i = 0; i < codePoint.length; i++) this.advance();
+		while (i < len) {
+			const code = source.charCodeAt(i);
+			if (code < 0x80) {
+				if (
+					(code >= 97 && code <= 122) ||
+					(code >= 65 && code <= 90) ||
+					(code >= 48 && code <= 57) ||
+					code === 95
+				) {
+					i++;
+					col++;
+					continue;
+				}
+				break;
+			}
+			const cp = source.codePointAt(i) as number;
+			if (!ID_CONTINUE_RE.test(String.fromCodePoint(cp))) {
+				break;
+			}
+			hasNonAscii = true;
+			col += utf8Length(cp);
+			i += cp > 0xffff ? 2 : 1;
 		}
 
-		// Check if this is a string prefix (f, r, b, u, fr, rf, br, rb)
-		if (
-			this.isStringPrefix(value) &&
-			(this.peek() === '"' || this.peek() === "'")
-		) {
-			// This is a prefixed string, scan the string part
-			this.scanPrefixedString(value, start);
-			return;
+		this.position.index = i;
+		this.position.column = col;
+		const raw = source.slice(startIndex, i);
+
+		// Check if this is a string prefix (r, b, u, fr, rf, br, rb, tr, rt)
+		if (raw.length <= 2) {
+			const nextCode = source.charCodeAt(i);
+			if (
+				(nextCode === 34 || nextCode === 39) &&
+				STRING_PREFIXES.has(raw.toLowerCase())
+			) {
+				this.scanPrefixedString(raw, startIndex, startLine, startCol);
+				return;
+			}
 		}
 
 		// CPython matches keywords against the raw spelling, then NFKC-
 		// normalizes identifiers (PEP 3131), so `ｗｉｄｔｈ` names `width`.
-		const tokenType = KEYWORDS.get(value) || TokenType.NAME;
+		// Pure ASCII identifiers are already NFKC-normalized.
+		const tokenType = KEYWORDS.get(raw) ?? TokenType.NAME;
 		this.addTokenAt(
 			tokenType,
-			tokenType === TokenType.NAME ? value.normalize("NFKC") : value,
-			start,
+			tokenType === TokenType.NAME && hasNonAscii ? raw.normalize("NFKC") : raw,
+			startLine,
+			startCol,
 		);
-	}
-
-	/**
-	 * Checks whether `value` is a valid Python string-prefix word (e.g.
-	 * `r`, `b`, `u`, `rb`, `fr`, `tr`) that, combined with a following quote,
-	 * denotes a raw/bytes/unicode/template string rather than a plain
-	 * identifier. Note: plain `f`/`t`-prefixed strings are handled
-	 * separately by {@link scanInterpolatedStringLiteral}, called eagerly from
-	 * {@link scanToken} before this check is reached for the
-	 * single-character `"f"`/`"t"` case.
-	 *
-	 * @param value - The already-scanned identifier text to test.
-	 * @returns `true` if `value` (case-insensitively) is a recognized
-	 *   string prefix.
-	 */
-	private isStringPrefix(value: string): boolean {
-		const lowerValue = value.toLowerCase();
-		return [
-			"f",
-			"r",
-			"b",
-			"u",
-			"t",
-			"fr",
-			"rf",
-			"br",
-			"rb",
-			"tr",
-			"rt",
-		].includes(lowerValue);
 	}
 
 	/**
 	 * Scans a prefixed string literal (e.g. `r"..."`, `rb'''...'''`,
 	 * `tr"..."`) whose prefix and opening quote have already been identified
-	 * by {@link scanIdentifier}. Behaves like {@link scanString} but
-	 * includes the prefix in the emitted token's value and does not itself
-	 * throw on an unterminated triple-quoted string reaching end of source
-	 * (unlike {@link scanString}/{@link scanInterpolatedStringLiteral}).
-	 *
-	 * When `prefix` contains `f`/`t` (a raw f-string or raw t-string, e.g.
-	 * `rf`/`tr`), brace nesting is tracked the same way as
-	 * {@link scanInterpolatedStringLiteral} so a quote character inside a `{expr}` field
-	 * doesn't terminate the literal early; plain `r`/`b`/`u` combos don't
-	 * track braces, since `{`/`}` are just literal characters there.
+	 * by {@link scanIdentifier}.
 	 *
 	 * @param prefix - The string prefix text already consumed (e.g. `"rb"`).
-	 * @param start - The position where the prefix began, used as the
-	 *   resulting token's start position.
+	 * @param startIndex - Source index where the prefix began.
+	 * @param startLine - 1-based line where the prefix began.
+	 * @param startCol - 0-based UTF-8 column where the prefix began.
 	 * @throws {Error} If a single-quoted prefixed string contains a raw
-	 *   newline.
+	 *   newline, or an interpolated prefixed string is unterminated.
 	 */
-	private scanPrefixedString(prefix: string, start: Position): void {
+	private scanPrefixedString(
+		prefix: string,
+		startIndex: number,
+		startLine: number,
+		startCol: number,
+	): void {
 		if (/[ft]/i.test(prefix)) {
-			this.scanInterpolatedRest(prefix, start);
+			this.scanInterpolatedRest(prefix, startIndex, startLine, startCol);
 			return;
 		}
-
-		const quote = this.peek();
-		this.advance(); // consume opening quote
-
-		// Check for triple quotes
-		const isTripleQuote = this.peek() === quote && this.peekNext() === quote;
-		if (isTripleQuote) {
-			this.advance(); // consume second quote
-			this.advance(); // consume third quote
-		}
-
-		let value = prefix + quote;
-		if (isTripleQuote) {
-			value += quote + quote;
-		}
-
-		while (this.position.index < this.source.length) {
-			const c = this.peek();
-
-			if (c === "\\") {
-				value += c;
-				this.advance();
-				if (this.position.index < this.source.length) {
-					value += this.peek();
-					this.advance();
-				}
-				continue;
-			}
-
-			if (isTripleQuote) {
-				if (
-					c === quote &&
-					this.peekNext() === quote &&
-					this.peek(2) === quote
-				) {
-					value += quote + quote + quote;
-					this.advance(); // consume first quote
-					this.advance(); // consume second quote
-					this.advance(); // consume third quote
-					break;
-				}
-			} else {
-				if (c === quote) {
-					value += quote;
-					this.advance();
-					break;
-				}
-				if (c === "\n") {
-					throw new Error(
-						`Unterminated string literal at line ${this.position.line}`,
-					);
-				}
-			}
-
-			value += c;
-			this.advance();
-		}
-
-		this.addTokenAt(TokenType.STRING, value, start);
+		this.scanQuotedString(startIndex, startLine, startCol, false);
 	}
 
 	/**
-	 * Attempts to match `twoChar` against the set of two-character
-	 * operators/delimiters (e.g. `==`, `->`, `+=`). If it matches, consumes
-	 * both characters and emits the corresponding token.
+	 * Dispatches a 1-, 2-, or 3-character operator/delimiter (as well as
+	 * leading-dot floats like `.5` and `\` line continuations) by its first
+	 * character code without allocating temporary lookahead slices.
 	 *
-	 * @param twoChar - The two characters at the current position.
-	 * @returns `true` if a two-character operator was matched and consumed;
-	 *   `false` if `twoChar` isn't a recognized operator, leaving the
-	 *   position unchanged so the caller can fall back to shorter matches.
+	 * @param code - UTF-16 code unit at the current position.
+	 * @throws {Error} If `code` is an unrecognized character or a `\` not
+	 *   followed by `\n`.
 	 */
-	private scanTwoCharOperator(twoChar: string): boolean {
-		const start = { ...this.position }; // Create a copy
-		let tokenType: TokenType | null = null;
+	private scanOperator(code: number): void {
+		const source = this.source;
+		const i = this.position.index;
+		const startLine = this.position.line;
+		const startCol = this.position.column;
+		const next = source.charCodeAt(i + 1);
 
-		switch (twoChar) {
-			case "**":
-				tokenType = TokenType.DOUBLESTAR;
-				break;
-			case "//":
-				tokenType = TokenType.DOUBLESLASH;
-				break;
-			case "<<":
-				tokenType = TokenType.LEFTSHIFT;
-				break;
-			case ">>":
-				tokenType = TokenType.RIGHTSHIFT;
-				break;
-			case "==":
-				tokenType = TokenType.EQEQUAL;
-				break;
-			case "<>":
-			case "!=":
-				tokenType = TokenType.NOTEQUAL;
-				break;
-			case "<=":
-				tokenType = TokenType.LESSEQUAL;
-				break;
-			case ">=":
-				tokenType = TokenType.GREATEREQUAL;
-				break;
-			case "+=":
-				tokenType = TokenType.PLUSEQUAL;
-				break;
-			case "-=":
-				tokenType = TokenType.MINEQUAL;
-				break;
-			case "*=":
-				tokenType = TokenType.STAREQUAL;
-				break;
-			case "/=":
-				tokenType = TokenType.SLASHEQUAL;
-				break;
-			case "%=":
-				tokenType = TokenType.PERCENTEQUAL;
-				break;
-			case "&=":
-				tokenType = TokenType.AMPEREQUAL;
-				break;
-			case "|=":
-				tokenType = TokenType.VBAREQUAL;
-				break;
-			case "^=":
-				tokenType = TokenType.CIRCUMFLEXEQUAL;
-				break;
-			case "@=":
-				tokenType = TokenType.ATEQUAL;
-				break;
-			case ":=":
-				tokenType = TokenType.COLONEQUAL;
-				break;
-			case "->":
-				tokenType = TokenType.RARROW;
-				break;
-		}
+		let type: TokenType;
+		let value: string;
+		let width = 1;
 
-		if (tokenType) {
-			this.advance();
-			this.advance();
-			this.addTokenAt(tokenType, twoChar, start);
-			return true;
-		}
-
-		return false;
-	}
-
-	/**
-	 * Attempts to match `threeChar` against the set of three-character
-	 * operators (e.g. `...`, `**=`, `//=`). If it matches, consumes all
-	 * three characters and emits the corresponding token. Checked before
-	 * {@link scanTwoCharOperator} so e.g. `...` isn't misread as `..` + `.`.
-	 *
-	 * @param threeChar - The three characters at the current position.
-	 * @returns `true` if a three-character operator was matched and
-	 *   consumed; `false` otherwise, leaving the position unchanged.
-	 */
-	private scanThreeCharOperator(threeChar: string): boolean {
-		const start = { ...this.position }; // Create a copy
-		let tokenType: TokenType | null = null;
-
-		switch (threeChar) {
-			case "...":
-				tokenType = TokenType.ELLIPSIS;
-				break;
-			case "<<=":
-				tokenType = TokenType.LEFTSHIFTEQUAL;
-				break;
-			case ">>=":
-				tokenType = TokenType.RIGHTSHIFTEQUAL;
-				break;
-			case "**=":
-				tokenType = TokenType.DOUBLESTAREQUAL;
-				break;
-			case "//=":
-				tokenType = TokenType.DOUBLESLASHEQUAL;
-				break;
-		}
-
-		if (tokenType) {
-			this.advance();
-			this.advance();
-			this.advance();
-			this.addTokenAt(tokenType, threeChar, start);
-			return true;
-		}
-
-		return false;
-	}
-
-	/**
-	 * Scans a single-character operator or delimiter.
-	 *
-	 * Also maintains {@link parenLevel}/{@link bracketLevel}/{@link braceLevel}
-	 * as `(`/`)`, `[`/`]`, and `{`/`}` are encountered, and handles the
-	 * backslash line-continuation form (`\` immediately followed by `\n`),
-	 * which consumes both characters and emits no token.
-	 *
-	 * @param c - The single character at the current position.
-	 * @throws {Error} If `c` is a backslash not followed by a newline, or
-	 *   is any other character not recognized as an operator/delimiter.
-	 */
-	private scanSingleCharOperator(c: string): void {
-		const start = { ...this.position }; // Create a copy
-		let tokenType: TokenType;
-
-		switch (c) {
-			case "+":
-				tokenType = TokenType.PLUS;
-				break;
-			case "-":
-				tokenType = TokenType.MINUS;
-				break;
-			case "*":
-				tokenType = TokenType.STAR;
-				break;
-			case "/":
-				tokenType = TokenType.SLASH;
-				break;
-			case "%":
-				tokenType = TokenType.PERCENT;
-				break;
-			case "@":
-				tokenType = TokenType.AT;
-				break;
-			case "|":
-				tokenType = TokenType.VBAR;
-				break;
-			case "&":
-				tokenType = TokenType.AMPER;
-				break;
-			case "^":
-				tokenType = TokenType.CIRCUMFLEX;
-				break;
-			case "~":
-				tokenType = TokenType.TILDE;
-				break;
-			case "(":
-				tokenType = TokenType.LPAR;
+		switch (code) {
+			case 40: // (
 				this.parenLevel++;
+				type = TokenType.LPAR;
+				value = "(";
 				break;
-			case ")":
-				tokenType = TokenType.RPAR;
+			case 41: // )
 				this.parenLevel--;
+				type = TokenType.RPAR;
+				value = ")";
 				break;
-			case "[":
-				tokenType = TokenType.LSQB;
+			case 91: // [
 				this.bracketLevel++;
+				type = TokenType.LSQB;
+				value = "[";
 				break;
-			case "]":
-				tokenType = TokenType.RSQB;
+			case 93: // ]
 				this.bracketLevel--;
+				type = TokenType.RSQB;
+				value = "]";
 				break;
-			case "{":
-				tokenType = TokenType.LBRACE;
+			case 123: // {
 				this.braceLevel++;
+				type = TokenType.LBRACE;
+				value = "{";
 				break;
-			case "}":
-				tokenType = TokenType.RBRACE;
+			case 125: // }
 				this.braceLevel--;
+				type = TokenType.RBRACE;
+				value = "}";
 				break;
-			case ",":
-				tokenType = TokenType.COMMA;
+			case 44: // ,
+				type = TokenType.COMMA;
+				value = ",";
 				break;
-			case ":":
-				tokenType = TokenType.COLON;
+			case 59: // ;
+				type = TokenType.SEMI;
+				value = ";";
 				break;
-			case ".":
-				tokenType = TokenType.DOT;
+			case 126: // ~
+				type = TokenType.TILDE;
+				value = "~";
 				break;
-			case ";":
-				tokenType = TokenType.SEMI;
-				break;
-			case "=":
-				tokenType = TokenType.EQUAL;
-				break;
-			case "<":
-				tokenType = TokenType.LESS;
-				break;
-			case ">":
-				tokenType = TokenType.GREATER;
-				break;
-			case "\\":
-				// Handle line continuation
-				if (this.peek(1) === "\n") {
-					this.advance(); // consume '\\'
-					this.advance(); // consume '\n' (already advances line/column)
-					return; // Don't emit a token, just continue
+			case 58: // : or :=
+				if (next === 61) {
+					type = TokenType.COLONEQUAL;
+					value = ":=";
+					width = 2;
 				} else {
-					throw new Error(
-						`Unexpected character '${c}' at line ${this.position.line}, column ${this.position.column}`,
-					);
+					type = TokenType.COLON;
+					value = ":";
 				}
+				break;
+			case 61: // = or ==
+				if (next === 61) {
+					type = TokenType.EQEQUAL;
+					value = "==";
+					width = 2;
+				} else {
+					type = TokenType.EQUAL;
+					value = "=";
+				}
+				break;
+			case 46: // . or ... or .5
+				if (isDigitCode(next)) {
+					this.scanNumber();
+					return;
+				}
+				if (next === 46 && source.charCodeAt(i + 2) === 46) {
+					type = TokenType.ELLIPSIS;
+					value = "...";
+					width = 3;
+				} else {
+					type = TokenType.DOT;
+					value = ".";
+				}
+				break;
+			case 43: // + or +=
+				if (next === 61) {
+					type = TokenType.PLUSEQUAL;
+					value = "+=";
+					width = 2;
+				} else {
+					type = TokenType.PLUS;
+					value = "+";
+				}
+				break;
+			case 45: // - or -= or ->
+				if (next === 62) {
+					type = TokenType.RARROW;
+					value = "->";
+					width = 2;
+				} else if (next === 61) {
+					type = TokenType.MINEQUAL;
+					value = "-=";
+					width = 2;
+				} else {
+					type = TokenType.MINUS;
+					value = "-";
+				}
+				break;
+			case 42: // * or *= or ** or **=
+				if (next === 42) {
+					if (source.charCodeAt(i + 2) === 61) {
+						type = TokenType.DOUBLESTAREQUAL;
+						value = "**=";
+						width = 3;
+					} else {
+						type = TokenType.DOUBLESTAR;
+						value = "**";
+						width = 2;
+					}
+				} else if (next === 61) {
+					type = TokenType.STAREQUAL;
+					value = "*=";
+					width = 2;
+				} else {
+					type = TokenType.STAR;
+					value = "*";
+				}
+				break;
+			case 47: // / or /= or // or //=
+				if (next === 47) {
+					if (source.charCodeAt(i + 2) === 61) {
+						type = TokenType.DOUBLESLASHEQUAL;
+						value = "//=";
+						width = 3;
+					} else {
+						type = TokenType.DOUBLESLASH;
+						value = "//";
+						width = 2;
+					}
+				} else if (next === 61) {
+					type = TokenType.SLASHEQUAL;
+					value = "/=";
+					width = 2;
+				} else {
+					type = TokenType.SLASH;
+					value = "/";
+				}
+				break;
+			case 37: // % or %=
+				if (next === 61) {
+					type = TokenType.PERCENTEQUAL;
+					value = "%=";
+					width = 2;
+				} else {
+					type = TokenType.PERCENT;
+					value = "%";
+				}
+				break;
+			case 64: // @ or @=
+				if (next === 61) {
+					type = TokenType.ATEQUAL;
+					value = "@=";
+					width = 2;
+				} else {
+					type = TokenType.AT;
+					value = "@";
+				}
+				break;
+			case 124: // | or |=
+				if (next === 61) {
+					type = TokenType.VBAREQUAL;
+					value = "|=";
+					width = 2;
+				} else {
+					type = TokenType.VBAR;
+					value = "|";
+				}
+				break;
+			case 38: // & or &=
+				if (next === 61) {
+					type = TokenType.AMPEREQUAL;
+					value = "&=";
+					width = 2;
+				} else {
+					type = TokenType.AMPER;
+					value = "&";
+				}
+				break;
+			case 94: // ^ or ^=
+				if (next === 61) {
+					type = TokenType.CIRCUMFLEXEQUAL;
+					value = "^=";
+					width = 2;
+				} else {
+					type = TokenType.CIRCUMFLEX;
+					value = "^";
+				}
+				break;
+			case 60: // < or <= or <> or << or <<=
+				if (next === 60) {
+					if (source.charCodeAt(i + 2) === 61) {
+						type = TokenType.LEFTSHIFTEQUAL;
+						value = "<<=";
+						width = 3;
+					} else {
+						type = TokenType.LEFTSHIFT;
+						value = "<<";
+						width = 2;
+					}
+				} else if (next === 61) {
+					type = TokenType.LESSEQUAL;
+					value = "<=";
+					width = 2;
+				} else if (next === 62) {
+					type = TokenType.NOTEQUAL;
+					value = "<>";
+					width = 2;
+				} else {
+					type = TokenType.LESS;
+					value = "<";
+				}
+				break;
+			case 62: // > or >= or >> or >>=
+				if (next === 62) {
+					if (source.charCodeAt(i + 2) === 61) {
+						type = TokenType.RIGHTSHIFTEQUAL;
+						value = ">>=";
+						width = 3;
+					} else {
+						type = TokenType.RIGHTSHIFT;
+						value = ">>";
+						width = 2;
+					}
+				} else if (next === 61) {
+					type = TokenType.GREATEREQUAL;
+					value = ">=";
+					width = 2;
+				} else {
+					type = TokenType.GREATER;
+					value = ">";
+				}
+				break;
+			case 33: // !=
+				if (next === 61) {
+					type = TokenType.NOTEQUAL;
+					value = "!=";
+					width = 2;
+					break;
+				}
+				throw new Error(
+					`Unexpected character '${source[i]}' at line ${startLine}, column ${startCol}`,
+				);
+			case 92: // \ line continuation
+				if (next === 10) {
+					this.position.index = i + 2;
+					this.position.line = startLine + 1;
+					this.position.column = 0;
+					return;
+				}
+				throw new Error(
+					`Unexpected character '${source[i]}' at line ${startLine}, column ${startCol}`,
+				);
 			default:
 				throw new Error(
-					`Unexpected character '${c}' at line ${this.position.line}, column ${this.position.column}`,
+					`Unexpected character '${source[i]}' at line ${startLine}, column ${startCol}`,
 				);
 		}
 
-		this.advance();
-		this.addTokenAt(tokenType, c, start);
+		this.position.index = i + width;
+		this.position.column = startCol + width;
+		this.addTokenAt(type, value, startLine, startCol);
 	}
 
 	/**
-	 * Returns the character `offset` positions ahead of the current index
-	 * without consuming it.
-	 *
-	 * @param offset - How many characters ahead to look (0 = current
-	 *   character). Defaults to `0`.
-	 * @returns The character at that position, or `""` if it is past the
-	 *   end of the source.
+	 * Advances {@link position} from its current index up to `endIndex`,
+	 * maintaining exact line numbers and UTF-8 byte column offsets (with an
+	 * ASCII fast path).
 	 */
-	private peek(offset: number = 0): string {
-		const index = this.position.index + offset;
-		return index < this.source.length ? this.source[index] : "";
-	}
+	private advanceTo(endIndex: number): void {
+		const source = this.source;
+		let i = this.position.index;
+		let line = this.position.line;
+		let col = this.position.column;
 
-	/**
-	 * Returns the full code point at the current position without consuming
-	 * it: two UTF-16 units for a character outside the Basic Multilingual
-	 * Plane (e.g. `𝒞`), so it can be classified as a whole.
-	 *
-	 * @returns The code point as a string, or `""` at end of source.
-	 */
-	private peekCodePoint(): string {
-		const codePoint = this.source.codePointAt(this.position.index);
-		return codePoint === undefined ? "" : String.fromCodePoint(codePoint);
-	}
-
-	/**
-	 * Returns the character immediately after the current one, without
-	 * consuming it. Equivalent to `peek(1)`.
-	 */
-	private peekNext(): string {
-		return this.peek(1);
-	}
-
-	/**
-	 * Consumes and returns the current character, advancing the position by
-	 * one. Updates `line`/`column` bookkeeping when crossing a `\n`.
-	 *
-	 * @returns The consumed character, or `""` if already at end of source.
-	 */
-	private advance(): string {
-		const c = this.peek();
-		if (c === "\n") {
-			this.position.line++;
-			this.position.column = 0;
-		} else {
-			const code = c.charCodeAt(0);
-			const prevCode =
-				this.position.index > 0
-					? this.source.charCodeAt(this.position.index - 1)
-					: 0;
-			const isLowSurrogateOfPreviousPair =
-				code >= 0xdc00 &&
-				code <= 0xdfff &&
-				prevCode >= 0xd800 &&
-				prevCode <= 0xdbff;
-			// A surrogate pair's byte length is attributed entirely to its
-			// high half (by utf8LengthAt, which looks ahead to combine the
-			// pair); skip the low half here so it isn't double-counted.
-			if (!isLowSurrogateOfPreviousPair) {
-				this.position.column += utf8LengthAt(this.source, this.position.index);
+		while (i < endIndex) {
+			const code = source.charCodeAt(i);
+			if (code < 0x80) {
+				if (code === 10) {
+					line++;
+					col = 0;
+				} else {
+					col++;
+				}
+				i++;
+			} else {
+				const bytes = utf8LengthAt(source, i);
+				col += bytes;
+				i += bytes === 4 ? 2 : 1;
 			}
 		}
-		this.position.index++;
-		return c;
+
+		this.position.index = i;
+		this.position.line = line;
+		this.position.column = col;
+	}
+
+	/**
+	 * Checks whether the non-ASCII code point at `index` satisfies Unicode
+	 * `ID_Start` (PEP 3131). Only called when `charCodeAt(index) >= 128`.
+	 */
+	private isUnicodeIdStart(index: number): boolean {
+		const cp = this.source.codePointAt(index) as number;
+		return ID_START_RE.test(String.fromCodePoint(cp));
 	}
 
 	/**
@@ -1273,69 +1356,27 @@ export class Lexer {
 	 *   tokens).
 	 */
 	private addToken(type: TokenType, value: string): void {
-		this.addTokenAt(type, value, this.position);
+		this.addTokenAt(type, value, this.position.line, this.position.column);
 	}
 
 	/**
-	 * Appends a token to the output list, using `start` as the token's
-	 * start position and the lexer's current position as its end position.
-	 *
-	 * @param type - The token's type.
-	 * @param value - The token's raw source text.
-	 * @param start - The position captured before the token's characters
-	 *   were consumed.
+	 * Appends a token to the output list, using `(startLine, startCol)` as the
+	 * token's start position and the lexer's current position as its end
+	 * position.
 	 */
-	private addTokenAt(type: TokenType, value: string, start: Position): void {
+	private addTokenAt(
+		type: TokenType,
+		value: string,
+		startLine: number,
+		startCol: number,
+	): void {
 		this.tokens.push({
 			type,
 			value,
-			lineno: start.line,
-			col_offset: start.column,
+			lineno: startLine,
+			col_offset: startCol,
 			end_lineno: this.position.line,
 			end_col_offset: this.position.column,
 		});
-	}
-
-	/** Returns `true` if `c` is an ASCII digit (`0`-`9`). */
-	private isDigit(c: string): boolean {
-		return c >= "0" && c <= "9";
-	}
-
-	/** Returns `true` if `c` is a valid hexadecimal digit (`0`-`9`, `a`-`f`, `A`-`F`). */
-	private isHexDigit(c: string): boolean {
-		return this.isDigit(c) || (c >= "a" && c <= "f") || (c >= "A" && c <= "F");
-	}
-
-	/** Returns `true` if `c` is a valid octal digit (`0`-`7`). */
-	private isOctalDigit(c: string): boolean {
-		return c >= "0" && c <= "7";
-	}
-
-	/** Returns `true` if `c` is a valid binary digit (`0` or `1`). */
-	private isBinaryDigit(c: string): boolean {
-		return c === "0" || c === "1";
-	}
-
-	/**
-	 * Returns `true` if `c` is a letter usable as the start of a Python
-	 * identifier. Uses the Unicode `\p{ID_Start}` property class (rather
-	 * than an ASCII-only or plain-letter check) because Python identifiers
-	 * may start with any `XID_Start` character (PEP 3131), which
-	 * `ID_Start` closely approximates.
-	 */
-	private isAlpha(c: string): boolean {
-		return /^\p{ID_Start}$/u.test(c);
-	}
-
-	/**
-	 * Returns `true` if `c` is valid inside (not necessarily starting) a
-	 * Python identifier. Uses `\p{ID_Continue}` rather than
-	 * letter-or-digit, since Python's `XID_Continue` (PEP 3131) also
-	 * admits combining marks (e.g. Hebrew niqqud) and connector
-	 * punctuation — `ID_Continue` closely approximates it and already
-	 * includes decimal digits.
-	 */
-	private isAlphaNumeric(c: string): boolean {
-		return /^\p{ID_Continue}$/u.test(c);
 	}
 }

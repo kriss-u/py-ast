@@ -221,15 +221,37 @@ export function scanField(
  * @returns The index just past the literal or identifier (`text.length` for
  * an unterminated literal), or `undefined` if neither starts at `i`.
  */
+const ID_CONTINUE_RE = /^\p{ID_Continue}$/u;
+
+/**
+ * Returns `true` if the character at `text[index]` is valid inside a Python
+ * identifier (`ID_Continue`), using an ASCII fast path before falling back
+ * to the Unicode property regex.
+ */
+function isIdContinueChar(text: string, index: number): boolean {
+	const code = text.charCodeAt(index);
+	if (code < 0x80) {
+		return (
+			(code >= 97 && code <= 122) ||
+			(code >= 65 && code <= 90) ||
+			(code >= 48 && code <= 57) ||
+			code === 95
+		);
+	}
+	return ID_CONTINUE_RE.test(text[index]);
+}
+
 function skipLiteralOrWord(text: string, i: number): number | undefined {
-	if (text[i] === '"' || text[i] === "'") return skipStringLiteral(text, i, "");
-	if (!/\p{ID_Continue}/u.test(text[i])) return undefined;
+	const ch = text[i];
+	if (ch === '"' || ch === "'") return skipStringLiteral(text, i, "");
+	if (!isIdContinueChar(text, i)) return undefined;
 	let wordEnd = i + 1;
-	while (wordEnd < text.length && /\p{ID_Continue}/u.test(text[wordEnd])) {
+	while (wordEnd < text.length && isIdContinueChar(text, wordEnd)) {
 		wordEnd++;
 	}
 	const word = text.slice(i, wordEnd);
-	const quoted = text[wordEnd] === '"' || text[wordEnd] === "'";
+	const next = text[wordEnd];
+	const quoted = next === '"' || next === "'";
 	return quoted && STRING_PREFIXES.has(word.toLowerCase())
 		? skipStringLiteral(text, wordEnd, word)
 		: wordEnd;
@@ -277,6 +299,7 @@ function skipStringLiteral(
  * @returns The text without its comments.
  */
 export function stripComments(text: string): string {
+	if (!text.includes("#")) return text;
 	let out = "";
 	let i = 0;
 	while (i < text.length) {
