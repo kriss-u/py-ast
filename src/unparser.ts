@@ -78,6 +78,54 @@ interface UnparseContext {
 	commentsByLine?: Map<number, Comment[]>;
 }
 
+/** Compound statement node types whose body determines indentation width. */
+const INDENT_BLOCK_NODES = new Set([
+	"FunctionDef",
+	"AsyncFunctionDef",
+	"ClassDef",
+	"If",
+	"For",
+	"While",
+	"With",
+	"Try",
+]);
+
+/** Node types that can contain nested statements (and thus indented blocks). */
+const STMT_CONTAINER_NODES = new Set([
+	"Module",
+	"Interactive",
+	"FunctionDef",
+	"AsyncFunctionDef",
+	"ClassDef",
+	"If",
+	"For",
+	"AsyncFor",
+	"While",
+	"With",
+	"AsyncWith",
+	"Try",
+	"TryStar",
+	"ExceptHandler",
+	"Match",
+	"MatchCase",
+]);
+
+/**
+ * Splits a recorded `quote_style` (e.g. `rb"""`, `f'`, `"`) into its prefix
+ * letters and trailing quote delimiter without regex allocation.
+ */
+function splitQuoteStyle(recordedStyle: string): [string, string] {
+	let i = 0;
+	while (
+		i < recordedStyle.length &&
+		recordedStyle.charCodeAt(i) !== 34 &&
+		recordedStyle.charCodeAt(i) !== 39
+	) {
+		i++;
+	}
+	return [recordedStyle.slice(0, i), recordedStyle.slice(i)];
+}
+
 /**
  * Infer the indentation string used by the original source by walking the
  * AST for the first indented block (function/class/if/for/while/with/try)
@@ -91,24 +139,14 @@ function detectIndentStyle(node: ASTNodeUnion): string {
 	// Default to 4 spaces if we can't detect
 	let detectedIndent = "    ";
 
-	// biome-ignore lint/suspicious/noExplicitAny: AST traversal requires handling dynamic structures
-	function traverse(n: any): void {
-		if (!n || typeof n !== "object") return;
+	function traverse(n: Record<string, unknown>): void {
+		const nodeType = n.nodeType as string;
 
 		// Look for indented blocks (functions, classes, if statements, etc.)
-		if (
-			n.nodeType === "FunctionDef" ||
-			n.nodeType === "AsyncFunctionDef" ||
-			n.nodeType === "ClassDef" ||
-			n.nodeType === "If" ||
-			n.nodeType === "For" ||
-			n.nodeType === "While" ||
-			n.nodeType === "With" ||
-			n.nodeType === "Try"
-		) {
-			// Check if we have body with statements that have col_offset info
-			if (n.body && Array.isArray(n.body) && n.body.length > 0) {
-				const firstBodyStmt = n.body[0];
+		if (INDENT_BLOCK_NODES.has(nodeType)) {
+			const body = n.body;
+			if (Array.isArray(body) && body.length > 0) {
+				const firstBodyStmt = body[0] as Record<string, unknown> | undefined;
 				if (
 					firstBodyStmt &&
 					typeof firstBodyStmt.col_offset === "number" &&
@@ -116,29 +154,35 @@ function detectIndentStyle(node: ASTNodeUnion): string {
 				) {
 					const indentSize = firstBodyStmt.col_offset - n.col_offset;
 					if (indentSize > 0 && indentSize <= 8) {
-						// Reasonable indent sizes
-						if (indentSize === 1) {
-							detectedIndent = "\t"; // Tab
-						} else {
-							detectedIndent = " ".repeat(indentSize); // Spaces
-						}
-						return; // Found it, stop searching
+						detectedIndent = indentSize === 1 ? "\t" : " ".repeat(indentSize);
+						return;
 					}
 				}
 			}
 		}
 
-		// Recursively search through the AST
-		for (const value of Object.values(n)) {
+		// Only statement containers can hold nested compound statements; skip
+		// descending into expressions, literals, and leaf nodes.
+		if (!STMT_CONTAINER_NODES.has(nodeType)) {
+			return;
+		}
+
+		for (const key in n) {
+			const value = n[key];
 			if (Array.isArray(value)) {
-				value.forEach(traverse);
+				for (let i = 0; i < value.length; i++) {
+					const item = value[i];
+					if (item && typeof item === "object") {
+						traverse(item as Record<string, unknown>);
+					}
+				}
 			} else if (value && typeof value === "object") {
-				traverse(value);
+				traverse(value as Record<string, unknown>);
 			}
 		}
 	}
 
-	traverse(node);
+	traverse(node as unknown as Record<string, unknown>);
 	return detectedIndent;
 }
 
@@ -180,6 +224,8 @@ export function unparse(
  */
 class Unparser extends NodeVisitor {
 	private barryAsFLUFL = false;
+	/** Cached `"\n" + indentString.repeat(level)` prefixes indexed by indent level. */
+	private indentPrefixes: string[] = ["\n"];
 
 	/**
 	 * @param context - Shared mutable state (output buffer, indentation,
@@ -190,10 +236,11 @@ class Unparser extends NodeVisitor {
 	}
 
 	/**
-	 * Dispatches to the matching `visit_<NodeType>` method (via the base
-	 * {@link NodeVisitor}), then appends any trailing inline comment attached
-	 * to the node. Statement nodes may carry an `inlineComment` produced by
-	 * the parser for `# comment` text following them on the same line.
+	 * Dispatches to the matching `visit_<NodeType>` method directly via the
+	 * static {@link UNPARSER_DISPATCH} table, then appends any trailing inline
+	 * comment attached to the node. Statement nodes may carry an
+	 * `inlineComment` produced by the parser for `# comment` text following
+	 * them on the same line.
 	 *
 	 * @param node - The AST node to render.
 	 * @returns Whatever the underlying `visit_*` method returns (unused by
@@ -201,7 +248,8 @@ class Unparser extends NodeVisitor {
 	 */
 	// biome-ignore lint/suspicious/noExplicitAny: Visitor pattern requires dynamic return types
 	visit(node: ASTNodeUnion): any {
-		const result = super.visit(node);
+		const method = UNPARSER_DISPATCH[node.nodeType];
+		const result = method ? method.call(this, node) : this.genericVisit(node);
 
 		// After visiting a statement node, check for inline comments
 		if ("inlineComment" in node && node.inlineComment) {
@@ -212,13 +260,18 @@ class Unparser extends NodeVisitor {
 	}
 
 	/**
-	 * Appends raw text fragments to the output buffer without any newline or
-	 * indentation handling.
-	 *
-	 * @param text - One or more text fragments to append in order.
+	 * Appends 1–3 raw text fragments to the output buffer without rest-array
+	 * allocation or indentation handling.
 	 */
-	private write(...text: string[]): void {
-		this.context.source.push(...text);
+	private write(a: string, b?: string, c?: string): void {
+		const src = this.context.source;
+		src.push(a);
+		if (b !== undefined) {
+			src.push(b);
+			if (c !== undefined) {
+				src.push(c);
+			}
+		}
 	}
 
 	/**
@@ -237,13 +290,15 @@ class Unparser extends NodeVisitor {
 	private fill(text: string = ""): void {
 		if (this.context.isFirstStatement) {
 			this.context.isFirstStatement = false;
-			this.write(text);
+			this.context.source.push(text);
 		} else {
-			this.write(
-				"\n",
-				this.context.indentString.repeat(this.context.indent),
-				text,
-			);
+			const indent = this.context.indent;
+			let prefix = this.indentPrefixes[indent];
+			if (prefix === undefined) {
+				prefix = `\n${this.context.indentString.repeat(indent)}`;
+				this.indentPrefixes[indent] = prefix;
+			}
+			this.context.source.push(prefix, text);
 		}
 	}
 
@@ -424,11 +479,7 @@ class Unparser extends NodeVisitor {
 		// If we have the original quote style, use it exactly
 		const recordedStyle = node.quote_style;
 		if (recordedStyle !== undefined) {
-			// Both capture groups accept an empty match, so this regex always
-			// matches and `prefixMatch` is never null.
-			// biome-ignore lint/style/noNonNullAssertion: regex is provably total, see comment above
-			const prefixMatch = recordedStyle.match(/^([fFrRbBuUtT]*)(.*)/)!;
-			const quote = prefixMatch[2];
+			const [, quote] = splitQuoteStyle(recordedStyle);
 			return [recordedStyle, quote];
 		}
 
@@ -1745,13 +1796,15 @@ class Unparser extends NodeVisitor {
 	): string {
 		const recordedStyle = node.quote_style;
 		if (recordedStyle !== undefined) {
-			// Both capture groups accept an empty match, so this regex always
-			// matches and `prefixMatch` is never null.
-			// biome-ignore lint/style/noNonNullAssertion: regex is provably total, see comment above
-			const prefixMatch = recordedStyle.match(/^([fFrRbBuU]*)(.*)/)!;
-			const prefix = prefixMatch[1];
-			const quoteStyle = prefixMatch[2];
-			const isRaw = /[rR]/.test(prefix);
+			if (recordedStyle === '"') {
+				return `"${this.escapeString(value, '"')}"`;
+			}
+			if (recordedStyle === "'") {
+				return `'${this.escapeString(value, "'")}'`;
+			}
+
+			const [prefix, quoteStyle] = splitQuoteStyle(recordedStyle);
+			const isRaw = prefix.includes("r") || prefix.includes("R");
 
 			// Raw strings' value is the exact original source text (their
 			// escape sequences were never decoded), so it's always safe to
@@ -1780,20 +1833,51 @@ class Unparser extends NodeVisitor {
 
 	/**
 	 * Escapes backslashes, newlines, carriage returns, tabs, and the given
-	 * quote character in `value` so it can be embedded in a single-quoted
-	 * (non-triple) Python string literal.
+	 * quote character in `value` in a single pass so it can be embedded in a
+	 * single-quoted (non-triple) Python string literal without per-call
+	 * `RegExp` compilation. Returns `value` unchanged when no escaping is
+	 * needed.
 	 *
 	 * @param value - Raw string content to escape.
 	 * @param quote - The quote character (`"` or `'`) the string will be wrapped in.
 	 * @returns The escaped string body (without surrounding quotes).
 	 */
 	private escapeString(value: string, quote: string): string {
-		return value
-			.replace(/\\/g, "\\\\")
-			.replace(/\n/g, "\\n")
-			.replace(/\r/g, "\\r")
-			.replace(/\t/g, "\\t")
-			.replace(new RegExp(`\\${quote}`, "g"), `\\${quote}`);
+		const quoteCode = quote.charCodeAt(0);
+		const len = value.length;
+		let result = "";
+		let lastIndex = 0;
+
+		for (let i = 0; i < len; i++) {
+			const code = value.charCodeAt(i);
+			let esc: string;
+			if (code === 92) {
+				esc = "\\\\";
+			} else if (code === 10) {
+				esc = "\\n";
+			} else if (code === 13) {
+				esc = "\\r";
+			} else if (code === 9) {
+				esc = "\\t";
+			} else if (code === quoteCode) {
+				esc = quoteCode === 34 ? '\\"' : "\\'";
+			} else {
+				continue;
+			}
+			if (lastIndex < i) {
+				result += value.slice(lastIndex, i);
+			}
+			result += esc;
+			lastIndex = i + 1;
+		}
+
+		if (lastIndex === 0) {
+			return value;
+		}
+		if (lastIndex < len) {
+			result += value.slice(lastIndex);
+		}
+		return result;
 	}
 
 	/**
@@ -2380,5 +2464,25 @@ class Unparser extends NodeVisitor {
 		this.interleave(", ", (arg) => this.visit(arg), node.argtypes);
 		this.write(") -> ");
 		this.visit(node.returns);
+	}
+}
+
+/**
+ * Static `nodeType -> visit_<NodeType>` dispatch table built once from
+ * {@link Unparser.prototype} so `Unparser.visit()` avoids per-node template
+ * string construction and dual camelCase/snake_case property lookups.
+ */
+const UNPARSER_DISPATCH: Record<
+	string,
+	(this: Unparser, node: ASTNodeUnion) => unknown
+> = Object.create(null);
+
+for (const name of Object.getOwnPropertyNames(Unparser.prototype)) {
+	if (name.startsWith("visit_")) {
+		const fn = (Unparser.prototype as unknown as Record<string, unknown>)[name];
+		UNPARSER_DISPATCH[name.slice(6)] = fn as (
+			this: Unparser,
+			node: ASTNodeUnion,
+		) => unknown;
 	}
 }

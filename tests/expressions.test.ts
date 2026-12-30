@@ -1210,3 +1210,47 @@ describe("T-strings (PEP 750 template strings)", () => {
 	// by "F-string Parsing Edge Cases" > "self-documenting expression works
 	// the same way in a t-string interpolation" above.
 });
+
+describe("Numeric, String, and Interpolated Literal Edge Cases", () => {
+	test.each<[string, number | bigint]>([
+		["0b1111_1111_1111_1111", 65535],
+		["0x1_0000_0000_0000_0000", 0x10000000000000000n],
+		["0o777777777777777777777", 0o777777777777777777777n],
+	])("parses wide non-decimal integer literal %s", (source, expected) => {
+		const ast = parseCode(`${source}\n`);
+		const expr = (ast.body[0] as Extract<StmtNode, { nodeType: "Expr" }>)
+			.value as Extract<ExprNode, { nodeType: "Constant" }>;
+		expect(expr.value).toBe(expected);
+	});
+
+	test.each(["0x", "0X", "0o", "0O", "0b", "0B", "0x_", "0o_", "0b_"])(
+		"rejects bare radix literal %s without digits",
+		(source) => {
+			expect(() => parseCode(`x = ${source}\n`)).toThrow(SyntaxError);
+		},
+	);
+
+	test("preserves lone trailing backslash in an unterminated bytes literal", () => {
+		const ast = parseCode("b'abc\\\\");
+		const expr = (ast.body[0] as Extract<StmtNode, { nodeType: "Expr" }>)
+			.value as Extract<ExprNode, { nodeType: "Constant" }>;
+		expect(expr.value).toBe("abc\\");
+	});
+
+	test("parses Unicode identifier and tracks astral UTF-8 column offsets in f-strings", () => {
+		const ast = parseCode('f"😀 {café}"\n');
+		const expr = (ast.body[0] as Extract<StmtNode, { nodeType: "Expr" }>)
+			.value as Extract<ExprNode, { nodeType: "JoinedStr" }>;
+		const fv = expr.values[1] as Extract<
+			ExprNode,
+			{ nodeType: "FormattedValue" }
+		>;
+		expect(fv.value).toMatchObject({
+			nodeType: "Name",
+			id: "café",
+			lineno: 1,
+			// `f"` (2) + `😀` (4 UTF-8 bytes) + ` ` (1) + `{` (1) = 8
+			col_offset: 8,
+		});
+	});
+});

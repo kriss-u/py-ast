@@ -332,6 +332,7 @@ describe("Lexer operators", () => {
 		expect(() => new Lexer("x = $\n").tokenize()).toThrow(
 			/Unexpected character/,
 		);
+		expect(() => new Lexer("!x\n").tokenize()).toThrow(/Unexpected character/);
 	});
 });
 
@@ -356,6 +357,10 @@ describe("UTF-8 byte-offset column tracking", () => {
 		expect(utf8Length("😀".codePointAt(0) as number)).toBe(4);
 	});
 
+	it("utf8LengthAt: returns 1 for ASCII characters", () => {
+		expect(utf8LengthAt("abc", 0)).toBe(1);
+	});
+
 	it("utf8LengthAt: combines a UTF-16 surrogate pair into one 4-byte codepoint", () => {
 		expect(utf8LengthAt("😀x", 0)).toBe(4);
 	});
@@ -365,18 +370,62 @@ describe("UTF-8 byte-offset column tracking", () => {
 		expect(utf8LengthAt(lone, 0)).toBe(3);
 	});
 
-	it("a multi-byte character earlier on the line shifts later token columns", () => {
-		const tokens = new Lexer("x = 'é' + 1\n").tokenize();
+	test.each<[string, string, number]>([
+		["2-byte accented char in string", "x = 'é' + 1\n", 9],
+		["4-byte emoji surrogate pair in string", "x = '😀' + 1\n", 11],
+		["backslash before 2-byte char in string", "'\\é' + 1\n", 6],
+		["backslash before 4-byte emoji in string", "'\\😀' + 1\n", 8],
+		["4-byte emoji inside f-string", "f'😀 {x}' + 1\n", 12],
+		["2-byte and 4-byte chars in Unicode identifier", "café_𝒞 + 1\n", 11],
+	])("UTF-8 byte-offset column after %s", (_label, source, expectedPlusCol) => {
+		const tokens = new Lexer(source).tokenize();
 		const plus = tokens.find((t) => t.type === TokenType.PLUS);
-		// 'é' is 2 UTF-8 bytes but 1 JS character; naive counting would put
-		// '+' one column earlier than CPython does.
-		expect(plus?.col_offset).toBe(9);
+		expect(plus?.col_offset).toBe(expectedPlusCol);
 	});
 
-	it("an emoji (surrogate pair) earlier on the line shifts later token columns", () => {
-		const tokens = new Lexer("x = '😀' + 1\n").tokenize();
-		const plus = tokens.find((t) => t.type === TokenType.PLUS);
-		expect(plus?.col_offset).toBe(11);
+	test.each<[string, string]>([
+		["BMP accented identifier", "café"],
+		["CJK identifier", "変数_1"],
+		["NFKC-normalized fullwidth identifier", "ｗｉｄｔｈ"],
+		["astral math italic identifier", "𝒞_val"],
+	])("scans Unicode identifier (%s)", (_label, ident) => {
+		const tokens = new Lexer(`${ident} = 1\n`).tokenize();
+		expect(tokens[0].type).toBe(TokenType.NAME);
+		expect(tokens[0].value).toBe(ident.normalize("NFKC"));
+	});
+
+	it("tracks UTF-8 byte offsets accurately across comments containing multi-byte and astral chars", () => {
+		const tokens = new Lexer("x = 1  # café 😀\ny = 2\n").tokenize();
+		const comment = tokens.find((t) => t.type === TokenType.COMMENT);
+		expect(comment?.value).toBe("# café 😀");
+		// "# " (2) + "caf" (3) + "é" (2) + " " (1) + "😀" (4) = 12 UTF-8 bytes
+		expect(comment?.col_offset).toBe(7);
+		expect(comment?.end_col_offset).toBe(19);
+	});
+
+	it("skips comment tokens when comments option is false while preserving positions", () => {
+		const source = "# top comment\nx = 1  # inline 😀\ny = 2\n";
+		const tokens = new Lexer(source, { comments: false }).tokenize();
+		expect(tokens.some((t) => t.type === TokenType.COMMENT)).toBe(false);
+		const yTok = tokens.find(
+			(t) => t.type === TokenType.NAME && t.value === "y",
+		);
+		expect(yTok?.lineno).toBe(3);
+		expect(yTok?.col_offset).toBe(0);
+	});
+
+	test.each<[string, string]>([
+		["trailing inline spaces at EOF", "x = 1   "],
+		["trailing whitespace-only line at EOF", "x = 1\n    "],
+	])("handles %s cleanly", (_label, source) => {
+		const tokens = new Lexer(source).tokenize();
+		expect(tokens.map((t) => t.type)).toEqual([
+			TokenType.NAME,
+			TokenType.EQUAL,
+			TokenType.NUMBER,
+			TokenType.NEWLINE,
+			TokenType.EOF,
+		]);
 	});
 });
 
